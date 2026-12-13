@@ -39,7 +39,7 @@
       </p>
     </section>
 
-    <!-- Local Audio Upload & Analysis Card -->
+    <!-- Local Audio Upload & Detailed Player Card -->
     <section class="card" aria-labelledby="uploadHeading">
       <div class="card-header">
         <h2 id="uploadHeading">1. Analyze a Local Audio File</h2>
@@ -93,10 +93,81 @@
         <p id="analysisErrorText"></p>
       </div>
 
-      <!-- Local Audio Player -->
-      <div id="audioPlayerWrapper" class="audio-player-wrapper hidden">
-        <label for="audioPlayer" class="player-label">Local Playback (click any chord below to jump)</label>
-        <audio id="audioPlayer" controls preload="metadata"></audio>
+      <!-- Detailed Custom Studio Audio Player -->
+      <div id="audioPlayerWrapper" class="studio-player hidden" aria-label="Detailed audio player">
+        <audio id="audioPlayer" preload="metadata"></audio>
+
+        <div class="player-top">
+          <div class="player-track-info">
+            <span class="player-badge">LOCAL AUDIO</span>
+            <strong id="playerTrackTitle" class="player-title">No track loaded</strong>
+            <div id="playerTechSpecs" class="player-specs">
+              <span class="spec-chip">Loading waveform…</span>
+            </div>
+          </div>
+          <div id="playerChordLive" class="player-live-chord hidden">
+            <span class="live-dot" aria-hidden="true"></span>
+            <span id="playerChordLiveText">—</span>
+          </div>
+        </div>
+
+        <!-- Interactive Waveform Scrubber -->
+        <div id="waveformWrap" class="waveform-wrap" role="slider" aria-label="Audio seek waveform" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" tabindex="0">
+          <canvas id="waveformCanvas" class="waveform-canvas"></canvas>
+          <div id="waveformHoverTime" class="waveform-hover-time hidden">0:00</div>
+        </div>
+
+        <!-- Time & Transport Controls -->
+        <div class="player-controls-row">
+          <div class="transport-group">
+            <button id="skipBackBtn" class="icon-btn" type="button" title="Back 5 seconds" aria-label="Skip backward 5 seconds">
+              -5s
+            </button>
+
+            <button id="playPauseBtn" class="play-btn" type="button" title="Play or Pause (Space)" aria-label="Play">
+              <svg id="playIcon" viewBox="0 0 24 24" width="22" height="22" fill="currentColor" aria-hidden="true">
+                <path d="M8 5.14v14l11-7-11-7z" />
+              </svg>
+              <svg id="pauseIcon" class="hidden" viewBox="0 0 24 24" width="22" height="22" fill="currentColor" aria-hidden="true">
+                <path d="M6 5h4v14H6zm8 0h4v14h-4z" />
+              </svg>
+            </button>
+
+            <button id="skipFwdBtn" class="icon-btn" type="button" title="Forward 5 seconds" aria-label="Skip forward 5 seconds">
+              +5s
+            </button>
+
+            <div class="time-readout">
+              <span id="playerTimeDisplay" class="time-current">0:00 / 0:00</span>
+              <span id="playerRemainDisplay" class="time-remain">-0:00</span>
+            </div>
+          </div>
+
+          <div class="utility-group">
+            <div class="speed-group" role="group" aria-label="Playback speed">
+              <button type="button" class="speed-btn" data-speed="0.5">0.5x</button>
+              <button type="button" class="speed-btn" data-speed="0.75">0.75x</button>
+              <button type="button" class="speed-btn active" data-speed="1">1x</button>
+              <button type="button" class="speed-btn" data-speed="1.25">1.25x</button>
+            </div>
+
+            <div class="volume-group">
+              <button id="muteBtn" class="icon-btn" type="button" title="Mute / Unmute" aria-label="Mute or unmute">
+                <svg id="volIcon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+                  <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
+                </svg>
+                <svg id="muteIcon" class="hidden" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+                  <line x1="23" y1="9" x2="17" y2="15"></line>
+                  <line x1="17" y1="9" x2="23" y2="15"></line>
+                </svg>
+              </button>
+              <label for="volumeSlider" class="sr-only">Volume</label>
+              <input id="volumeSlider" class="volume-slider" type="range" min="0" max="1" step="0.02" value="1" />
+            </div>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -123,7 +194,7 @@
         <div class="metric-box">
           <span class="metric-label">Chord Segments</span>
           <strong id="segmentCountValue" class="metric-value">—</strong>
-          <span id="chordMeta" class="metric-sub muted">Major &amp; minor triad estimate</span>
+          <span id="chordMeta" class="metric-sub muted">Beat-synced major &amp; minor estimate</span>
         </div>
       </div>
 
