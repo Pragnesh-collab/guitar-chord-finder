@@ -1,0 +1,908 @@
+(() => {
+  'use strict';
+
+  const TARGET_SAMPLE_RATE = 44100;
+  const FRAME_SIZE = 4096;
+  const HOP_SIZE = 2048;
+  const CHUNK_SECONDS = 45;
+
+  // DOM References
+  const engineStatus = document.getElementById('engineStatus');
+  const engineStatusText = document.getElementById('engineStatusText');
+  const retryEngineBtn = document.getElementById('retryEngineBtn');
+
+  const dropZone = document.getElementById('dropZone');
+  const audioFileInput = document.getElementById('audioFileInput');
+  const selectedFileBar = document.getElementById('selectedFileBar');
+  const fileNameLabel = document.getElementById('fileNameLabel');
+  const fileInfoLabel = document.getElementById('fileInfoLabel');
+  const analyzeBtn = document.getElementById('analyzeBtn');
+  const clearFileBtn = document.getElementById('clearFileBtn');
+
+  const analysisLoading = document.getElementById('analysisLoading');
+  const loadingStage = document.getElementById('loadingStage');
+  const loadingProgressBar = document.getElementById('loadingProgressBar');
+  const loadingHint = document.getElementById('loadingHint');
+  const analysisError = document.getElementById('analysisError');
+  const analysisErrorText = document.getElementById('analysisErrorText');
+
+  const audioPlayerWrapper = document.getElementById('audioPlayerWrapper');
+  const audioPlayer = document.getElementById('audioPlayer');
+
+  const resultsSection = document.getElementById('resultsSection');
+  const analysisDurationBadge = document.getElementById('analysisDurationBadge');
+  const bpmValue = document.getElementById('bpmValue');
+  const bpmMeta = document.getElementById('bpmMeta');
+  const keyValue = document.getElementById('keyValue');
+  const keyMeta = document.getElementById('keyMeta');
+  const segmentCountValue = document.getElementById('segmentCountValue');
+  const chordDiagramsGrid = document.getElementById('chordDiagramsGrid');
+  const chordTimeline = document.getElementById('chordTimeline');
+  const chordSegmentsEmpty = document.getElementById('chordSegmentsEmpty');
+  const activeChordReadout = document.getElementById('activeChordReadout');
+  const activeChordName = document.getElementById('activeChordName');
+
+  const youtubeForm = document.getElementById('youtubeForm');
+  const youtubeUrlInput = document.getElementById('youtubeUrlInput');
+  const clearYoutubeBtn = document.getElementById('clearYoutubeBtn');
+  const youtubeError = document.getElementById('youtubeError');
+  const youtubeErrorText = document.getElementById('youtubeErrorText');
+  const youtubeEmbedContainer = document.getElementById('youtubeEmbedContainer');
+  const youtubeIframe = document.getElementById('youtubeIframe');
+  const youtubeIdLabel = document.getElementById('youtubeIdLabel');
+
+  // Application State
+  let essentiaInstance = null;
+  let engineInitPromise = null;
+  let selectedFile = null;
+  let currentObjectUrl = null;
+  let isAnalyzing = false;
+  let currentSegments = [];
+
+  // Standard beginner guitar chord voicings [E2, A2, D3, G3, B3, E4] (-1 = muted, 0 = open)
+  const GUITAR_VOICINGS = {
+    C:   { frets: [-1, 3, 2, 0, 1, 0], baseFret: 1 },
+    Cm:  { frets: [-1, 3, 5, 5, 4, 3], baseFret: 3, barre: 3 },
+    'C#':  { frets: [-1, 4, 6, 6, 6, 4], baseFret: 4, barre: 4 },
+    'C#m': { frets: [-1, 4, 6, 6, 5, 4], baseFret: 4, barre: 4 },
+    Db:  { frets: [-1, 4, 6, 6, 6, 4], baseFret: 4, barre: 4 },
+    Dbm: { frets: [-1, 4, 6, 6, 5, 4], baseFret: 4, barre: 4 },
+    D:   { frets: [-1, -1, 0, 2, 3, 2], baseFret: 1 },
+    Dm:  { frets: [-1, -1, 0, 2, 3, 1], baseFret: 1 },
+    Eb:  { frets: [-1, 6, 8, 8, 8, 6], baseFret: 6, barre: 6 },
+    Ebm: { frets: [-1, 6, 8, 8, 7, 6], baseFret: 6, barre: 6 },
+    'D#':  { frets: [-1, 6, 8, 8, 8, 6], baseFret: 6, barre: 6 },
+    'D#m': { frets: [-1, 6, 8, 8, 7, 6], baseFret: 6, barre: 6 },
+    E:   { frets: [0, 2, 2, 1, 0, 0], baseFret: 1 },
+    Em:  { frets: [0, 2, 2, 0, 0, 0], baseFret: 1 },
+    F:   { frets: [1, 3, 3, 2, 1, 1], baseFret: 1, barre: 1 },
+    Fm:  { frets: [1, 3, 3, 1, 1, 1], baseFret: 1, barre: 1 },
+    'F#':  { frets: [2, 4, 4, 3, 2, 2], baseFret: 2, barre: 2 },
+    'F#m': { frets: [2, 4, 4, 2, 2, 2], baseFret: 2, barre: 2 },
+    Gb:  { frets: [2, 4, 4, 3, 2, 2], baseFret: 2, barre: 2 },
+    Gbm: { frets: [2, 4, 4, 2, 2, 2], baseFret: 2, barre: 2 },
+    G:   { frets: [3, 2, 0, 0, 0, 3], baseFret: 1 },
+    Gm:  { frets: [3, 5, 5, 3, 3, 3], baseFret: 3, barre: 3 },
+    Ab:  { frets: [4, 6, 6, 5, 4, 4], baseFret: 4, barre: 4 },
+    Abm: { frets: [4, 6, 6, 4, 4, 4], baseFret: 4, barre: 4 },
+    'G#':  { frets: [4, 6, 6, 5, 4, 4], baseFret: 4, barre: 4 },
+    'G#m': { frets: [4, 6, 6, 4, 4, 4], baseFret: 4, barre: 4 },
+    A:   { frets: [-1, 0, 2, 2, 2, 0], baseFret: 1 },
+    Am:  { frets: [-1, 0, 2, 2, 1, 0], baseFret: 1 },
+    Bb:  { frets: [-1, 1, 3, 3, 3, 1], baseFret: 1, barre: 1 },
+    Bbm: { frets: [-1, 1, 3, 3, 2, 1], baseFret: 1, barre: 1 },
+    'A#':  { frets: [-1, 1, 3, 3, 3, 1], baseFret: 1, barre: 1 },
+    'A#m': { frets: [-1, 1, 3, 3, 2, 1], baseFret: 1, barre: 1 },
+    B:   { frets: [-1, 2, 4, 4, 4, 2], baseFret: 2, barre: 2 },
+    Bm:  { frets: [-1, 2, 4, 4, 3, 2], baseFret: 2, barre: 2 }
+  };
+
+  // --- Utilities ---
+
+  function yieldToUi() {
+    return new Promise((resolve) => setTimeout(resolve, 25));
+  }
+
+  function formatTime(seconds) {
+    const safe = Math.max(0, Math.floor(seconds));
+    const mins = Math.floor(safe / 60);
+    const secs = safe % 60;
+    return `${mins}:${secs.toString().padStart(2, '0')}`;
+  }
+
+  function formatBytes(bytes) {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  function setEngineBadge(state, text, showRetry = false) {
+    engineStatus.classList.remove('engine-loading', 'engine-ready', 'engine-error');
+    engineStatus.classList.add(state);
+    engineStatusText.textContent = text;
+    retryEngineBtn.classList.toggle('hidden', !showRetry);
+  }
+
+  function showAnalysisError(message) {
+    analysisErrorText.textContent = message;
+    analysisError.classList.remove('hidden');
+  }
+
+  function hideAnalysisError() {
+    analysisError.classList.add('hidden');
+    analysisErrorText.textContent = '';
+  }
+
+  function setLoadingState(active, stage = '', percent = 0, hint = '') {
+    analysisLoading.classList.toggle('hidden', !active);
+    if (active) {
+      loadingStage.textContent = stage;
+      loadingProgressBar.style.width = `${Math.min(100, Math.max(0, percent))}%`;
+      loadingHint.textContent = hint || 'Processing stays 100% local in your browser.';
+    }
+    analyzeBtn.disabled = active || !selectedFile;
+    clearFileBtn.disabled = active;
+  }
+
+  // Safely convert Emscripten VectorFloat / VectorString into a plain JS array
+  function vectorToJsArray(vec) {
+    if (!vec) return [];
+    if (Array.isArray(vec) || ArrayBuffer.isView(vec)) {
+      return Array.from(vec);
+    }
+    if (typeof vec.size === 'function' && typeof vec.get === 'function') {
+      const length = vec.size();
+      const result = new Array(length);
+      for (let i = 0; i < length; i++) {
+        result[i] = vec.get(i);
+      }
+      return result;
+    }
+    return [];
+  }
+
+  function deleteEssentiaResult(obj) {
+    if (!obj || typeof obj !== 'object') return;
+    for (const value of Object.values(obj)) {
+      if (value && typeof value.delete === 'function') {
+        try {
+          value.delete();
+        } catch {
+          // Ignore already-freed WASM handles
+        }
+      }
+    }
+  }
+
+  // --- Essentia.js WASM Initialization ---
+
+  async function initEssentia() {
+    if (essentiaInstance) return essentiaInstance;
+    if (engineInitPromise) return engineInitPromise;
+
+    setEngineBadge('engine-loading', 'Loading Essentia.js WASM…', false);
+
+    engineInitPromise = (async () => {
+      try {
+        if (typeof EssentiaWASM === 'undefined' || typeof Essentia === 'undefined') {
+          throw new Error(
+            'Essentia.js scripts could not be loaded. Check your internet connection or reload the page.'
+          );
+        }
+
+        const wasmModule =
+          typeof EssentiaWASM === 'function' ? await EssentiaWASM() : await EssentiaWASM;
+        essentiaInstance = new Essentia(wasmModule);
+        setEngineBadge('engine-ready', 'Essentia WASM Ready', false);
+        return essentiaInstance;
+      } catch (err) {
+        engineInitPromise = null;
+        setEngineBadge('engine-error', 'WASM Engine Error', true);
+        throw err;
+      }
+    })();
+
+    return engineInitPromise;
+  }
+
+  retryEngineBtn.addEventListener('click', () => {
+    initEssentia().catch((err) => showAnalysisError(err.message));
+  });
+
+  // --- File Selection & Validation ---
+
+  function isSupportedAudioFile(file) {
+    if (!file) return false;
+    const name = file.name.toLowerCase();
+    const validExt = name.endsWith('.mp3') || name.endsWith('.wav');
+    const validMime =
+      file.type === 'audio/mpeg' ||
+      file.type === 'audio/mp3' ||
+      file.type === 'audio/wav' ||
+      file.type === 'audio/x-wav' ||
+      file.type === 'audio/wave' ||
+      file.type === '';
+    return validExt && validMime;
+  }
+
+  function clearSelectedFile() {
+    if (isAnalyzing) return;
+    selectedFile = null;
+    audioFileInput.value = '';
+    selectedFileBar.classList.add('hidden');
+    audioPlayerWrapper.classList.add('hidden');
+    resultsSection.classList.add('hidden');
+    activeChordReadout.classList.add('hidden');
+    chordDiagramsGrid.innerHTML = '';
+    chordTimeline.innerHTML = '';
+    currentSegments = [];
+    hideAnalysisError();
+
+    if (currentObjectUrl) {
+      URL.revokeObjectURL(currentObjectUrl);
+      currentObjectUrl = null;
+    }
+    audioPlayer.removeAttribute('src');
+    audioPlayer.load();
+  }
+
+  function handleFileSelection(file) {
+    if (isAnalyzing) return;
+    hideAnalysisError();
+
+    if (!isSupportedAudioFile(file)) {
+      showAnalysisError('Please choose a valid .mp3 or .wav audio file.');
+      return;
+    }
+
+    if (file.size === 0) {
+      showAnalysisError('The selected file is empty.');
+      return;
+    }
+
+    selectedFile = file;
+    fileNameLabel.textContent = file.name;
+    fileInfoLabel.textContent = `${formatBytes(file.size)} • Ready to analyze locally`;
+    selectedFileBar.classList.remove('hidden');
+    analyzeBtn.disabled = false;
+
+    if (currentObjectUrl) {
+      URL.revokeObjectURL(currentObjectUrl);
+    }
+    currentObjectUrl = URL.createObjectURL(file);
+    audioPlayer.src = currentObjectUrl;
+    audioPlayerWrapper.classList.remove('hidden');
+
+    resultsSection.classList.add('hidden');
+    activeChordReadout.classList.add('hidden');
+    currentSegments = [];
+  }
+
+  dropZone.addEventListener('click', () => {
+    if (!isAnalyzing) audioFileInput.click();
+  });
+
+  dropZone.addEventListener('keydown', (e) => {
+    if ((e.key === 'Enter' || e.key === ' ') && !isAnalyzing) {
+      e.preventDefault();
+      audioFileInput.click();
+    }
+  });
+
+  audioFileInput.addEventListener('change', (e) => {
+    const file = e.target.files?.[0];
+    if (file) handleFileSelection(file);
+  });
+
+  dropZone.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    if (!isAnalyzing) dropZone.classList.add('drag-over');
+  });
+
+  dropZone.addEventListener('dragleave', () => {
+    dropZone.classList.remove('drag-over');
+  });
+
+  dropZone.addEventListener('drop', (e) => {
+    e.preventDefault();
+    dropZone.classList.remove('drag-over');
+    if (isAnalyzing) return;
+    const file = e.dataTransfer?.files?.[0];
+    if (file) handleFileSelection(file);
+  });
+
+  clearFileBtn.addEventListener('click', clearSelectedFile);
+
+  // --- Audio Decoding, Downmixing & 44.1 kHz Resampling ---
+
+  async function decodeAndPrepareMono44100(file) {
+    const arrayBuffer = await file.arrayBuffer();
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) {
+      throw new Error('Web Audio API is not supported in this browser.');
+    }
+
+    const audioCtx = new AudioCtx();
+    let decoded;
+    try {
+      decoded = await audioCtx.decodeAudioData(arrayBuffer);
+    } catch {
+      throw new Error(
+        'Could not decode this audio file. Make sure it is a valid, uncorrupted MP3 or WAV file.'
+      );
+    } finally {
+      await audioCtx.close().catch(() => {});
+    }
+
+    if (!decoded || decoded.duration < 1) {
+      throw new Error('Audio is too short to analyze (minimum ~1 second required).');
+    }
+
+    // Downmix all channels to mono Float32Array
+    const channels = decoded.numberOfChannels;
+    const mono = new Float32Array(decoded.length);
+    for (let ch = 0; ch < channels; ch++) {
+      const channelData = decoded.getChannelData(ch);
+      for (let i = 0; i < decoded.length; i++) {
+        mono[i] += channelData[i] / channels;
+      }
+    }
+
+    // Essentia RhythmExtractor2013 & TonalExtractor expect 44100 Hz
+    if (decoded.sampleRate === TARGET_SAMPLE_RATE) {
+      return { samples: mono, duration: decoded.duration, sampleRate: TARGET_SAMPLE_RATE };
+    }
+
+    const OfflineCtx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    const targetLength = Math.max(1, Math.round(decoded.duration * TARGET_SAMPLE_RATE));
+    const offlineCtx = new OfflineCtx(1, targetLength, TARGET_SAMPLE_RATE);
+    const monoBuffer = offlineCtx.createBuffer(1, mono.length, decoded.sampleRate);
+    monoBuffer.getChannelData(0).set(mono);
+
+    const src = offlineCtx.createBufferSource();
+    src.buffer = monoBuffer;
+    src.connect(offlineCtx.destination);
+    src.start(0);
+
+    const resampledBuffer = await offlineCtx.startRendering();
+    return {
+      samples: resampledBuffer.getChannelData(0),
+      duration: decoded.duration,
+      sampleRate: TARGET_SAMPLE_RATE
+    };
+  }
+
+  function computeRms(samples) {
+    if (!samples || samples.length === 0) return 0;
+    const stride = Math.max(1, Math.floor(samples.length / 200000));
+    let sumSq = 0;
+    let count = 0;
+    for (let i = 0; i < samples.length; i += stride) {
+      const v = samples[i];
+      sumSq += v * v;
+      count++;
+    }
+    return Math.sqrt(sumSq / Math.max(1, count));
+  }
+
+  function getCenteredExcerpt(samples, maxSeconds, sampleRate) {
+    const maxSamples = maxSeconds * sampleRate;
+    if (samples.length <= maxSamples) return samples;
+    const start = Math.floor((samples.length - maxSamples) / 2);
+    return samples.subarray(start, start + maxSamples);
+  }
+
+  // --- Chord Post-Processing (Strictly derived from Essentia frame predictions) ---
+
+  function buildChordSegments(framePredictions, hopSize, sampleRate, totalDuration) {
+    if (framePredictions.length === 0) return [];
+
+    // 1. Light local majority smoothing (radius = 4 frames ≈ ±0.19s) to reduce single-frame jitter
+    const radius = 4;
+    const smoothed = new Array(framePredictions.length);
+    for (let i = 0; i < framePredictions.length; i++) {
+      const counts = new Map();
+      const start = Math.max(0, i - radius);
+      const end = Math.min(framePredictions.length - 1, i + radius);
+      for (let j = start; j <= end; j++) {
+        const label = framePredictions[j].chord;
+        counts.set(label, (counts.get(label) || 0) + 1);
+      }
+      let bestLabel = framePredictions[i].chord;
+      let bestCount = -1;
+      for (const [label, count] of counts.entries()) {
+        if (count > bestCount) {
+          bestCount = count;
+          bestLabel = label;
+        }
+      }
+      smoothed[i] = bestLabel;
+    }
+
+    // 2. Group consecutive identical chords into timestamped segments
+    const frameDuration = hopSize / sampleRate;
+    const segments = [];
+
+    for (let i = 0; i < smoothed.length; i++) {
+      const chord = smoothed[i];
+      const frameStart = framePredictions[i].time;
+      const frameEnd = Math.min(totalDuration, frameStart + frameDuration);
+
+      const last = segments[segments.length - 1];
+      if (last && last.chord === chord) {
+        last.endTime = frameEnd;
+      } else {
+        segments.push({
+          chord,
+          startTime: frameStart,
+          endTime: frameEnd
+        });
+      }
+    }
+
+    if (segments.length > 0) {
+      segments[segments.length - 1].endTime = totalDuration;
+    }
+
+    return segments;
+  }
+
+  // --- Essentia.js Analysis Pipeline ---
+
+  async function runEssentiaAnalysis(file) {
+    isAnalyzing = true;
+    hideAnalysisError();
+    resultsSection.classList.add('hidden');
+    activeChordReadout.classList.add('hidden');
+
+    try {
+      setLoadingState(true, 'Loading Essentia.js WASM engine…', 8);
+      await yieldToUi();
+      const essentia = await initEssentia();
+
+      setLoadingState(true, 'Decoding audio in browser…', 20);
+      await yieldToUi();
+      const { samples, duration, sampleRate } = await decodeAndPrepareMono44100(file);
+
+      if (computeRms(samples) < 1e-5) {
+        throw new Error('The audio file appears to be silent.');
+      }
+
+      // 1. BPM & Key on up to a 120-second centered excerpt for fast, accurate estimation
+      setLoadingState(true, 'Estimating BPM and musical key…', 35);
+      await yieldToUi();
+
+      const excerptSamples = getCenteredExcerpt(samples, 120, sampleRate);
+      let excerptVec = null;
+      let rhythmOut = null;
+      let keyOut = null;
+      let bpmResult = null;
+      let keyResult = null;
+
+      try {
+        excerptVec = essentia.arrayToVector(excerptSamples);
+        rhythmOut = essentia.RhythmExtractor2013(excerptVec);
+        const ticks = vectorToJsArray(rhythmOut.ticks);
+        bpmResult = {
+          bpm: Number.isFinite(rhythmOut.bpm) && rhythmOut.bpm > 0 ? rhythmOut.bpm : null,
+          confidence: Number.isFinite(rhythmOut.confidence) ? rhythmOut.confidence : null,
+          tickCount: ticks.length
+        };
+
+        keyOut = essentia.KeyExtractor(excerptVec);
+        keyResult = {
+          key: keyOut.key || null,
+          scale: keyOut.scale || null,
+          strength: Number.isFinite(keyOut.strength) ? keyOut.strength : null
+        };
+      } finally {
+        if (excerptVec) excerptVec.delete();
+        deleteEssentiaResult(rhythmOut);
+        deleteEssentiaResult(keyOut);
+      }
+
+      // 2. Chunked TonalExtractor across the full track for timestamped chord segments
+      const chunkSamples = CHUNK_SECONDS * sampleRate;
+      const totalChunks = Math.max(1, Math.ceil(samples.length / chunkSamples));
+      const framePredictions = [];
+
+      for (let chunkIdx = 0; chunkIdx < totalChunks; chunkIdx++) {
+        const startSample = chunkIdx * chunkSamples;
+        const endSample = Math.min(samples.length, startSample + chunkSamples);
+        const slice = samples.subarray(startSample, endSample);
+
+        if (slice.length < FRAME_SIZE) break;
+
+        const pct = 45 + Math.round(((chunkIdx + 1) / totalChunks) * 50);
+        setLoadingState(
+          true,
+          `Detecting chords (${chunkIdx + 1}/${totalChunks})…`,
+          pct,
+          `Analyzing ${formatTime(startSample / sampleRate)} – ${formatTime(endSample / sampleRate)}`
+        );
+        await yieldToUi();
+
+        let chunkVec = null;
+        let tonalOut = null;
+        try {
+          chunkVec = essentia.arrayToVector(slice);
+          tonalOut = essentia.TonalExtractor(chunkVec, FRAME_SIZE, HOP_SIZE, 440);
+
+          const chords = vectorToJsArray(tonalOut.chords_progression);
+          const strengths = vectorToJsArray(tonalOut.chords_strength);
+
+          // Fallback to TonalExtractor key if KeyExtractor returned empty
+          if (!keyResult?.key && tonalOut.key_key) {
+            keyResult = {
+              key: tonalOut.key_key,
+              scale: tonalOut.key_scale || '',
+              strength: Number.isFinite(tonalOut.key_strength) ? tonalOut.key_strength : null
+            };
+          }
+
+          for (let i = 0; i < chords.length; i++) {
+            const rawChord = typeof chords[i] === 'string' ? chords[i].trim() : '';
+            const strength = strengths[i] ?? 0;
+            const label = !rawChord || rawChord === 'N' || strength <= 0 ? 'N.C.' : rawChord;
+            framePredictions.push({
+              time: (startSample + i * HOP_SIZE) / sampleRate,
+              chord: label
+            });
+          }
+        } finally {
+          if (chunkVec) chunkVec.delete();
+          deleteEssentiaResult(tonalOut);
+        }
+      }
+
+      const segments = buildChordSegments(framePredictions, HOP_SIZE, sampleRate, duration);
+      renderAnalysisResults({ duration, bpmResult, keyResult, segments });
+    } catch (err) {
+      console.error(err);
+      showAnalysisError(err?.message || 'An unexpected error occurred while analyzing the audio.');
+    } finally {
+      isAnalyzing = false;
+      setLoadingState(false);
+    }
+  }
+
+  analyzeBtn.addEventListener('click', () => {
+    if (selectedFile && !isAnalyzing) {
+      runEssentiaAnalysis(selectedFile);
+    }
+  });
+
+  // --- SVG Guitar Chord Diagram Renderer ---
+
+  function createChordSvg(voicing) {
+    const svgNS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(svgNS, 'svg');
+    svg.setAttribute('viewBox', '0 0 110 120');
+    svg.setAttribute('class', 'diagram-svg');
+    svg.setAttribute('aria-hidden', 'true');
+
+    const left = 22;
+    const top = 22;
+    const width = 70;
+    const height = 80;
+    const stringGap = width / 5;
+    const fretGap = height / 4;
+
+    // Top nut or base fret label
+    if (voicing.baseFret === 1) {
+      const nut = document.createElementNS(svgNS, 'rect');
+      nut.setAttribute('x', left);
+      nut.setAttribute('y', top - 3);
+      nut.setAttribute('width', width);
+      nut.setAttribute('height', 4);
+      nut.setAttribute('fill', '#eef2f7');
+      svg.appendChild(nut);
+    } else {
+      const fretLabel = document.createElementNS(svgNS, 'text');
+      fretLabel.setAttribute('x', left - 8);
+      fretLabel.setAttribute('y', top + fretGap * 0.65);
+      fretLabel.setAttribute('text-anchor', 'end');
+      fretLabel.setAttribute('fill', '#f59e0b');
+      fretLabel.setAttribute('font-size', '11');
+      fretLabel.setAttribute('font-weight', '700');
+      fretLabel.textContent = `${voicing.baseFret}fr`;
+      svg.appendChild(fretLabel);
+    }
+
+    // Fret lines (5 lines = 4 fret spaces)
+    for (let f = 0; f <= 4; f++) {
+      const line = document.createElementNS(svgNS, 'line');
+      const y = top + f * fretGap;
+      line.setAttribute('x1', left);
+      line.setAttribute('y1', y);
+      line.setAttribute('x2', left + width);
+      line.setAttribute('y2', y);
+      line.setAttribute('stroke', '#475569');
+      line.setAttribute('stroke-width', '1.4');
+      svg.appendChild(line);
+    }
+
+    // 6 String lines
+    for (let s = 0; s < 6; s++) {
+      const line = document.createElementNS(svgNS, 'line');
+      const x = left + s * stringGap;
+      line.setAttribute('x1', x);
+      line.setAttribute('y1', top);
+      line.setAttribute('x2', x);
+      line.setAttribute('y2', top + height);
+      line.setAttribute('stroke', '#94a3b8');
+      line.setAttribute('stroke-width', s < 3 ? '1.8' : '1.2');
+      svg.appendChild(line);
+    }
+
+    // Barre indicator if applicable
+    if (voicing.barre) {
+      const firstIdx = voicing.frets.findIndex((f) => f >= voicing.barre);
+      const lastIdx = voicing.frets.length - 1;
+      if (firstIdx !== -1 && lastIdx > firstIdx) {
+        const relFret = voicing.barre - voicing.baseFret + 1;
+        const y = top + (relFret - 0.5) * fretGap;
+        const x1 = left + firstIdx * stringGap;
+        const x2 = left + lastIdx * stringGap;
+        const bar = document.createElementNS(svgNS, 'rect');
+        bar.setAttribute('x', x1 - 5);
+        bar.setAttribute('y', y - 5);
+        bar.setAttribute('width', x2 - x1 + 10);
+        bar.setAttribute('height', 10);
+        bar.setAttribute('rx', 5);
+        bar.setAttribute('fill', '#f59e0b');
+        svg.appendChild(bar);
+      }
+    }
+
+    // Open/Muted markers & finger dots
+    voicing.frets.forEach((fret, idx) => {
+      const x = left + idx * stringGap;
+      if (fret === -1) {
+        const txt = document.createElementNS(svgNS, 'text');
+        txt.setAttribute('x', x);
+        txt.setAttribute('y', top - 8);
+        txt.setAttribute('text-anchor', 'middle');
+        txt.setAttribute('fill', '#9aa8bc');
+        txt.setAttribute('font-size', '11');
+        txt.textContent = '×';
+        svg.appendChild(txt);
+      } else if (fret === 0) {
+        const circ = document.createElementNS(svgNS, 'circle');
+        circ.setAttribute('cx', x);
+        circ.setAttribute('cy', top - 11);
+        circ.setAttribute('r', 3.5);
+        circ.setAttribute('fill', 'none');
+        circ.setAttribute('stroke', '#eef2f7');
+        circ.setAttribute('stroke-width', '1.4');
+        svg.appendChild(circ);
+      } else {
+        const relFret = fret - voicing.baseFret + 1;
+        if (relFret >= 1 && relFret <= 4) {
+          const y = top + (relFret - 0.5) * fretGap;
+          const dot = document.createElementNS(svgNS, 'circle');
+          dot.setAttribute('cx', x);
+          dot.setAttribute('cy', y);
+          dot.setAttribute('r', 5);
+          dot.setAttribute('fill', '#f59e0b');
+          svg.appendChild(dot);
+        }
+      }
+    });
+
+    return svg;
+  }
+
+  // --- Render Analysis Results ---
+
+  function renderAnalysisResults({ duration, bpmResult, keyResult, segments }) {
+    currentSegments = segments;
+    analysisDurationBadge.textContent = `Duration: ${formatTime(duration)}`;
+
+    if (bpmResult?.bpm) {
+      bpmValue.textContent = `${Math.round(bpmResult.bpm)} BPM`;
+      bpmMeta.textContent =
+        bpmResult.confidence !== null
+          ? `Exact: ${bpmResult.bpm.toFixed(1)} • Confidence: ${bpmResult.confidence.toFixed(2)}`
+          : `Exact: ${bpmResult.bpm.toFixed(1)}`;
+    } else {
+      bpmValue.textContent = 'Not detected';
+      bpmMeta.textContent = 'No steady rhythmic pulse found';
+    }
+
+    if (keyResult?.key) {
+      keyValue.textContent = `${keyResult.key} ${keyResult.scale}`.trim();
+      keyMeta.textContent =
+        keyResult.strength !== null
+          ? `Key strength: ${(keyResult.strength * 100).toFixed(0)}%`
+          : 'Estimated tonal center';
+    } else {
+      keyValue.textContent = 'Not detected';
+      keyMeta.textContent = 'Insufficient tonal content';
+    }
+
+    const harmonicSegments = segments.filter((s) => s.chord !== 'N.C.');
+    segmentCountValue.textContent = String(harmonicSegments.length);
+
+    // Unique detected chords for guitar diagrams
+    chordDiagramsGrid.innerHTML = '';
+    const uniqueChords = [...new Set(harmonicSegments.map((s) => s.chord))];
+
+    if (uniqueChords.length === 0) {
+      chordDiagramsGrid.innerHTML =
+        '<p class="muted">No guitar chord diagrams to show for this audio.</p>';
+    } else {
+      for (const chordName of uniqueChords) {
+        const card = document.createElement('div');
+        card.className = 'diagram-card';
+        card.dataset.chord = chordName;
+
+        const title = document.createElement('div');
+        title.className = 'diagram-title';
+        title.textContent = chordName;
+        card.appendChild(title);
+
+        const voicing = GUITAR_VOICINGS[chordName];
+        if (voicing) {
+          card.appendChild(createChordSvg(voicing));
+        } else {
+          const fallback = document.createElement('p');
+          fallback.className = 'muted';
+          fallback.textContent = 'Voicing unavailable';
+          card.appendChild(fallback);
+        }
+
+        chordDiagramsGrid.appendChild(card);
+      }
+    }
+
+    // Timestamped segments timeline
+    chordTimeline.innerHTML = '';
+    const hasHarmonic = harmonicSegments.length > 0;
+    chordSegmentsEmpty.classList.toggle('hidden', hasHarmonic);
+
+    if (hasHarmonic) {
+      segments.forEach((seg, index) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'chord-segment';
+        btn.setAttribute('role', 'listitem');
+        btn.dataset.index = String(index);
+
+        const chordEl = document.createElement('span');
+        chordEl.className = seg.chord === 'N.C.' ? 'segment-chord no-chord' : 'segment-chord';
+        chordEl.textContent = seg.chord;
+
+        const timeEl = document.createElement('span');
+        timeEl.className = 'segment-time';
+        timeEl.textContent = `${formatTime(seg.startTime)} – ${formatTime(seg.endTime)}`;
+
+        btn.appendChild(chordEl);
+        btn.appendChild(timeEl);
+
+        btn.addEventListener('click', () => {
+          audioPlayer.currentTime = seg.startTime;
+          audioPlayer.play().catch(() => {});
+          highlightActiveChordAtTime(seg.startTime + 0.01);
+        });
+
+        chordTimeline.appendChild(btn);
+      });
+    }
+
+    resultsSection.classList.remove('hidden');
+    resultsSection.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+
+  function highlightActiveChordAtTime(currentTime) {
+    if (currentSegments.length === 0) return;
+
+    const activeIdx = currentSegments.findIndex(
+      (seg) => currentTime >= seg.startTime && currentTime < seg.endTime
+    );
+
+    const segmentButtons = chordTimeline.querySelectorAll('.chord-segment');
+    segmentButtons.forEach((btn) => {
+      btn.classList.toggle('active', Number(btn.dataset.index) === activeIdx);
+    });
+
+    const activeSeg = activeIdx >= 0 ? currentSegments[activeIdx] : null;
+    if (activeSeg) {
+      activeChordReadout.classList.remove('hidden');
+      activeChordName.textContent = activeSeg.chord;
+    }
+
+    const diagramCards = chordDiagramsGrid.querySelectorAll('.diagram-card');
+    diagramCards.forEach((card) => {
+      card.classList.toggle('active', Boolean(activeSeg && card.dataset.chord === activeSeg.chord));
+    });
+  }
+
+  audioPlayer.addEventListener('timeupdate', () => {
+    highlightActiveChordAtTime(audioPlayer.currentTime);
+  });
+
+  // --- YouTube URL Parser & Official Embed Only ---
+
+  function extractYouTubeVideoId(rawInput) {
+    const trimmed = rawInput.trim();
+    if (!trimmed) return null;
+
+    let url;
+    try {
+      url = new URL(trimmed.startsWith('http') ? trimmed : `https://${trimmed}`);
+    } catch {
+      return null;
+    }
+
+    const host = url.hostname.replace(/^www\./, '').toLowerCase();
+    const validId = /^[A-Za-z0-9_-]{11}$/;
+    let candidate = null;
+
+    if (host === 'youtu.be') {
+      candidate = url.pathname.split('/').filter(Boolean)[0] || null;
+    } else if (
+      host === 'youtube.com' ||
+      host === 'm.youtube.com' ||
+      host === 'music.youtube.com' ||
+      host === 'youtube-nocookie.com'
+    ) {
+      if (url.pathname === '/watch') {
+        candidate = url.searchParams.get('v');
+      } else {
+        const parts = url.pathname.split('/').filter(Boolean);
+        if (parts.length >= 2 && ['embed', 'shorts', 'live', 'v'].includes(parts[0])) {
+          candidate = parts[1];
+        }
+      }
+    }
+
+    return candidate && validId.test(candidate) ? candidate : null;
+  }
+
+  function clearYouTubePlayer() {
+    youtubeError.classList.add('hidden');
+    youtubeErrorText.textContent = '';
+    youtubeEmbedContainer.classList.add('hidden');
+    youtubeIframe.removeAttribute('src');
+    youtubeIdLabel.textContent = '';
+    clearYoutubeBtn.classList.add('hidden');
+  }
+
+  youtubeForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    youtubeError.classList.add('hidden');
+
+    const videoId = extractYouTubeVideoId(youtubeUrlInput.value);
+    if (!videoId) {
+      youtubeEmbedContainer.classList.add('hidden');
+      youtubeIframe.removeAttribute('src');
+      youtubeErrorText.textContent =
+        'Could not find a valid YouTube video ID. Paste a link like https://www.youtube.com/watch?v=... or https://youtu.be/...';
+      youtubeError.classList.remove('hidden');
+      return;
+    }
+
+    youtubeIframe.src = `https://www.youtube.com/embed/${encodeURIComponent(videoId)}`;
+    youtubeIdLabel.textContent = videoId;
+    youtubeEmbedContainer.classList.remove('hidden');
+    clearYoutubeBtn.classList.remove('hidden');
+  });
+
+  clearYoutubeBtn.addEventListener('click', () => {
+    youtubeUrlInput.value = '';
+    clearYouTubePlayer();
+  });
+
+  // Clean up object URL on page unload
+  window.addEventListener('beforeunload', () => {
+    if (currentObjectUrl) {
+      URL.revokeObjectURL(currentObjectUrl);
+    }
+  });
+
+  // Preload Essentia WASM engine on page load
+  initEssentia().catch(() => {
+    // Badge already displays retry state; analysis button will also surface the error if clicked
+  });
+})();
