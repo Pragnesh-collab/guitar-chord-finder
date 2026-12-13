@@ -61,6 +61,7 @@
   let currentSegments = [];
   let lastActiveIndex = -1;
   let syncRafId = null;
+  let syncOffsetSec = 0;
 
   // Standard beginner guitar chord voicings [E2, A2, D3, G3, B3, E4] (-1 = muted, 0 = open)
   const GUITAR_VOICINGS = {
@@ -99,6 +100,73 @@
     B:     { frets: [-1, 2, 4, 4, 4, 2], baseFret: 2, barre: 2 },
     Bm:    { frets: [-1, 2, 4, 4, 3, 2], baseFret: 2, barre: 2 }
   };
+
+  // Relative Major <-> Minor pairs (share 2/3 triad notes, common cause of 1-beat false jerks)
+  const RELATIVE_PAIRS = new Set([
+    'C|Am', 'Am|C', 'G|Em', 'Em|G', 'D|Bm', 'Bm|D',
+    'A|F#m', 'F#m|A', 'A|Gbm', 'Gbm|A',
+    'E|C#m', 'C#m|E', 'E|Dbm', 'Dbm|E',
+    'B|G#m', 'G#m|B', 'B|Abm', 'Abm|B',
+    'F#|D#m', 'D#m|F#', 'F#|Ebm', 'Ebm|F#', 'Gb|Ebm', 'Ebm|Gb',
+    'C#|A#m', 'A#m|C#', 'Db|Bbm', 'Bbm|Db',
+    'Ab|Fm', 'Fm|Ab', 'G#|Fm', 'Fm|G#',
+    'Eb|Cm', 'Cm|Eb', 'D#|Cm', 'Cm|D#',
+    'Bb|Gm', 'Gm|Bb', 'A#|Gm', 'Gm|A#',
+    'F|Dm', 'Dm|F'
+  ]);
+
+  // --- Sync Offset Fine-Tuner UI (injected into Timeline header) ---
+  function mountSyncFineTuner() {
+    const timelineHeader = activeChordReadout?.parentElement;
+    if (!timelineHeader || document.getElementById('syncOffsetControls')) return;
+
+    const wrap = document.createElement('div');
+    wrap.id = 'syncOffsetControls';
+    wrap.style.display = 'inline-flex';
+    wrap.style.alignItems = 'center';
+    wrap.style.gap = '0.35rem';
+    wrap.style.fontSize = '0.82rem';
+    wrap.style.color = 'var(--muted)';
+
+    const label = document.createElement('span');
+    label.id = 'syncOffsetLabel';
+    label.textContent = 'Sync: 0ms';
+
+    const minusBtn = document.createElement('button');
+    minusBtn.type = 'button';
+    minusBtn.className = 'btn btn-secondary';
+    minusBtn.textContent = '-50ms';
+    minusBtn.style.minHeight = '32px';
+    minusBtn.style.padding = '0.2rem 0.55rem';
+    minusBtn.style.fontSize = '0.78rem';
+    minusBtn.title = 'Shift highlight earlier';
+
+    const plusBtn = document.createElement('button');
+    plusBtn.type = 'button';
+    plusBtn.className = 'btn btn-secondary';
+    plusBtn.textContent = '+50ms';
+    plusBtn.style.minHeight = '32px';
+    plusBtn.style.padding = '0.2rem 0.55rem';
+    plusBtn.style.fontSize = '0.78rem';
+    plusBtn.title = 'Shift highlight later (helpful for Bluetooth latency)';
+
+    const updateOffset = (deltaMs) => {
+      const nextMs = Math.max(-500, Math.min(500, Math.round(syncOffsetSec * 1000) + deltaMs));
+      syncOffsetSec = nextMs / 1000;
+      label.textContent = `Sync: ${nextMs > 0 ? `+${nextMs}` : nextMs}ms`;
+      highlightActiveChordAtTime(audioPlayer.currentTime, true);
+    };
+
+    minusBtn.addEventListener('click', () => updateOffset(-50));
+    plusBtn.addEventListener('click', () => updateOffset(50));
+
+    wrap.appendChild(label);
+    wrap.appendChild(minusBtn);
+    wrap.appendChild(plusBtn);
+    timelineHeader.appendChild(wrap);
+  }
+
+  mountSyncFineTuner();
 
   // --- Utilities ---
 
@@ -403,83 +471,161 @@
     return samples.subarray(start, start + maxSamples);
   }
 
-  // --- Strength-Weighted Chord Smoothing & Segment Aggregation ---
+  // --- Clean Beat Tick Grid Preparation ---
 
-  function buildChordSegments(framePredictions, totalDuration) {
-    if (framePredictions.length === 0) return [];
+  function prepareBeatTicks(rawTicks, sliceDuration) {
+    const sorted = rawTicks
+      .filter((t) => Number.isFinite(t) && t >= 0.02 && t <= sliceDuration - 0.05)
+      .sort((a, b) => a - b);
 
-    // 1. Strength-weighted sliding window vote (radius = 5 frames ≈ ±0.23s)
-    const radius = 5;
-    const smoothed = new Array(framePredictions.length);
-
-    for (let i = 0; i < framePredictions.length; i++) {
-      const weights = new Map();
-      const start = Math.max(0, i - radius);
-      const end = Math.min(framePredictions.length - 1, i + radius);
-
-      for (let j = start; j <= end; j++) {
-        const frame = framePredictions[j];
-        const distDecay = 1 - Math.abs(j - i) / (radius + 2);
-        const w =
-          frame.chord === 'N.C.'
-            ? 0.35 * distDecay
-            : Math.max(0.15, frame.strength) * distDecay;
-        weights.set(frame.chord, (weights.get(frame.chord) || 0) + w);
-      }
-
-      let bestLabel = framePredictions[i].chord;
-      let bestWeight = -1;
-      for (const [label, weight] of weights.entries()) {
-        if (weight > bestWeight) {
-          bestWeight = weight;
-          bestLabel = label;
-        }
-      }
-      smoothed[i] = bestLabel;
-    }
-
-    // 2. Group consecutive frames into timestamped segments
-    const rawSegments = [];
-    for (let i = 0; i < smoothed.length; i++) {
-      const chord = smoothed[i];
-      const startTime = i === 0 ? 0 : framePredictions[i].time;
-      const nextTime =
-        i + 1 < framePredictions.length ? framePredictions[i + 1].time : totalDuration;
-
-      const last = rawSegments[rawSegments.length - 1];
-      if (last && last.chord === chord) {
-        last.endTime = nextTime;
-      } else {
-        rawSegments.push({ chord, startTime, endTime: nextTime });
+    // Filter out duplicate/too-close ticks (< 0.22s apart)
+    const clean = [];
+    for (const t of sorted) {
+      if (clean.length === 0 || t - clean[clean.length - 1] >= 0.22) {
+        clean.push(t);
       }
     }
 
-    if (rawSegments.length > 0) {
-      rawSegments[0].startTime = 0;
-      rawSegments[rawSegments.length - 1].endTime = totalDuration;
+    if (clean.length < 4) return [];
+
+    // Estimate median inter-beat interval
+    const diffs = [];
+    for (let i = 1; i < clean.length; i++) {
+      const d = clean[i] - clean[i - 1];
+      if (d >= 0.25 && d <= 1.8) diffs.push(d);
+    }
+    if (diffs.length === 0) return [];
+    diffs.sort((a, b) => a - b);
+    const medianBeat = diffs[Math.floor(diffs.length / 2)];
+
+    // Extrapolate beat grid to start and end of slice so edge beats aren't dropped
+    while (clean[0] - medianBeat >= 0.02) {
+      clean.unshift(clean[0] - medianBeat);
+    }
+    if (clean[0] > 0.15) {
+      clean.unshift(0);
     }
 
-    // 3. Remove tiny micro-blips (< 0.35s) sandwiched between identical chords
-    const cleaned = [];
-    for (let i = 0; i < rawSegments.length; i++) {
-      const seg = rawSegments[i];
-      const dur = seg.endTime - seg.startTime;
-      const prev = cleaned[cleaned.length - 1];
-      const next = rawSegments[i + 1];
-
-      if (dur < 0.35 && prev && next && prev.chord === next.chord) {
-        prev.endTime = seg.endTime;
-      } else if (prev && prev.chord === seg.chord) {
-        prev.endTime = seg.endTime;
-      } else {
-        cleaned.push({ ...seg });
-      }
+    while (clean[clean.length - 1] + medianBeat <= sliceDuration - 0.05) {
+      clean.push(clean[clean.length - 1] + medianBeat);
+    }
+    if (sliceDuration - clean[clean.length - 1] > 0.15) {
+      clean.push(sliceDuration);
     }
 
-    return cleaned;
+    return clean;
   }
 
-  // --- Essentia.js Analysis Pipeline ---
+  // --- Anti-Jerk Beat & Frame Stabilization ---
+
+  function stabilizeAndMergeSegments(rawUnits, totalDuration) {
+    if (rawUnits.length === 0) return [];
+
+    // Sort chronologically & close micro-gaps cleanly
+    const ordered = rawUnits
+      .slice()
+      .sort((a, b) => a.startTime - b.startTime)
+      .map((u) => ({ ...u }));
+
+    ordered[0].startTime = 0;
+    for (let i = 1; i < ordered.length; i++) {
+      ordered[i].startTime = ordered[i - 1].endTime;
+    }
+    ordered[ordered.length - 1].endTime = totalDuration;
+
+    // Pass 1: Suppress isolated 1-beat / short-blip islands (A -> B -> A)
+    // This eliminates false transition jerks like G -> Em -> G while keeping real changes cut-to-cut.
+    const stabilized = ordered.map((u) => ({ ...u }));
+    for (let i = 1; i < stabilized.length - 1; i++) {
+      const prev = stabilized[i - 1];
+      const curr = stabilized[i];
+      const next = stabilized[i + 1];
+
+      if (prev.chord === next.chord && curr.chord !== prev.chord) {
+        const dur = curr.endTime - curr.startTime;
+        const neighborAvgStrength = (prev.strength + next.strength) / 2;
+        const isRelative = RELATIVE_PAIRS.has(`${prev.chord}|${curr.chord}`);
+
+        if (
+          dur < 0.85 &&
+          (curr.strength <= neighborAvgStrength * 1.1 || isRelative || curr.chord === 'N.C.')
+        ) {
+          curr.chord = prev.chord;
+          curr.strength = neighborAvgStrength;
+        }
+      }
+    }
+
+    // Pass 2: Merge consecutive identical chords into crisp cut-to-cut segments
+    const merged = [];
+    for (const unit of stabilized) {
+      const last = merged[merged.length - 1];
+      if (last && last.chord === unit.chord) {
+        last.endTime = unit.endTime;
+      } else {
+        merged.push({
+          chord: unit.chord,
+          startTime: unit.startTime,
+          endTime: unit.endTime,
+          strength: unit.strength
+        });
+      }
+    }
+
+    // Pass 3: Clean up any tiny sub-0.3s leftover segment into its stronger neighbor
+    const finalSegments = [];
+    for (let i = 0; i < merged.length; i++) {
+      const seg = merged[i];
+      const dur = seg.endTime - seg.startTime;
+      if (dur < 0.3 && finalSegments.length > 0) {
+        finalSegments[finalSegments.length - 1].endTime = seg.endTime;
+      } else {
+        finalSegments.push(seg);
+      }
+    }
+
+    if (finalSegments.length > 0) {
+      finalSegments[0].startTime = 0;
+      finalSegments[finalSegments.length - 1].endTime = totalDuration;
+    }
+
+    return finalSegments;
+  }
+
+  function smoothFrameFallback(frameUnits, startSec, endSec) {
+    if (frameUnits.length === 0) return [];
+    const radius = 3;
+    const units = [];
+    for (let i = 0; i < frameUnits.length; i++) {
+      const weights = new Map();
+      const s = Math.max(0, i - radius);
+      const e = Math.min(frameUnits.length - 1, i + radius);
+      for (let j = s; j <= e; j++) {
+        const f = frameUnits[j];
+        const w = f.chord === 'N.C.' ? 0.3 : Math.max(0.15, f.strength);
+        weights.set(f.chord, (weights.get(f.chord) || 0) + w);
+      }
+      let bestChord = frameUnits[i].chord;
+      let bestW = -1;
+      for (const [ch, w] of weights.entries()) {
+        if (w > bestW) {
+          bestW = w;
+          bestChord = ch;
+        }
+      }
+      const uStart = i === 0 ? startSec : frameUnits[i].time;
+      const uEnd = i + 1 < frameUnits.length ? frameUnits[i + 1].time : endSec;
+      units.push({
+        chord: bestChord,
+        startTime: uStart,
+        endTime: uEnd,
+        strength: frameUnits[i].strength
+      });
+    }
+    return units;
+  }
+
+  // --- Essentia.js Beat-Locked Analysis Pipeline ---
 
   async function runEssentiaAnalysis(file) {
     isAnalyzing = true;
@@ -494,7 +640,7 @@
       await yieldToUi();
       const essentia = await initEssentia();
 
-      setLoadingState(true, 'Decoding audio in browser…', 18);
+      setLoadingState(true, 'Decoding audio in browser…', 16);
       await yieldToUi();
       const { samples, duration, sampleRate } = await decodeAndPrepareMono44100(file);
 
@@ -502,8 +648,8 @@
         throw new Error('The audio file appears to be silent.');
       }
 
-      // 1. Estimate BPM, Key & Tuning Frequency on a centered excerpt (up to 150s)
-      setLoadingState(true, 'Calibrating tuning, BPM & song key…', 32);
+      // 1. Estimate global BPM, Key & Tuning Frequency
+      setLoadingState(true, 'Calibrating tuning, BPM & song key…', 28);
       await yieldToUi();
 
       const excerptSamples = getCenteredExcerpt(samples, 150, sampleRate);
@@ -531,11 +677,9 @@
         }
 
         rhythmOut = essentia.RhythmExtractor2013(excerptVec);
-        const ticks = vectorToJsArray(rhythmOut.ticks);
         bpmResult = {
           bpm: Number.isFinite(rhythmOut.bpm) && rhythmOut.bpm > 0 ? rhythmOut.bpm : null,
-          confidence: Number.isFinite(rhythmOut.confidence) ? rhythmOut.confidence : null,
-          tickCount: ticks.length
+          confidence: Number.isFinite(rhythmOut.confidence) ? rhythmOut.confidence : null
         };
 
         keyOut = essentia.KeyExtractor(excerptVec);
@@ -551,11 +695,12 @@
         deleteEssentiaResult(keyOut);
       }
 
-      // 2. Overlap-context chunked TonalExtractor across the entire track
+      // 2. Beat-synchronized HPCP chord detection across chunks
       const stepSamples = CHUNK_SECONDS * sampleRate;
       const padSamples = CHUNK_OVERLAP_SECONDS * sampleRate;
       const totalChunks = Math.max(1, Math.ceil(samples.length / stepSamples));
-      const framePredictions = [];
+      const allRawUnits = [];
+      let usedBeatSyncCount = 0;
 
       for (let chunkIdx = 0; chunkIdx < totalChunks; chunkIdx++) {
         const coreStart = chunkIdx * stepSamples;
@@ -565,14 +710,16 @@
         const readStart = Math.max(0, coreStart - padSamples);
         const readEnd = Math.min(samples.length, coreEnd + padSamples);
         const slice = samples.subarray(readStart, readEnd);
+        const sliceDuration = slice.length / sampleRate;
 
+        const readStartSec = readStart / sampleRate;
         const coreStartSec = coreStart / sampleRate;
         const coreEndSec = coreEnd / sampleRate;
 
-        const pct = 42 + Math.round(((chunkIdx + 1) / totalChunks) * 53);
+        const pct = 38 + Math.round(((chunkIdx + 1) / totalChunks) * 57);
         setLoadingState(
           true,
-          `Detecting chords (${chunkIdx + 1}/${totalChunks})…`,
+          `Detecting beat-synced chords (${chunkIdx + 1}/${totalChunks})…`,
           pct,
           `Analyzing ${formatTime(coreStartSec)} – ${formatTime(coreEndSec)} • Tuning ${detectedTuningHz.toFixed(1)} Hz`
         );
@@ -580,12 +727,14 @@
 
         let chunkVec = null;
         let tonalOut = null;
+        let chunkRhythmOut = null;
+        let ticksVec = null;
+        let beatChordsOut = null;
+        let tightChordsOut = null;
+
         try {
           chunkVec = essentia.arrayToVector(slice);
           tonalOut = essentia.TonalExtractor(chunkVec, FRAME_SIZE, HOP_SIZE, detectedTuningHz);
-
-          const chords = vectorToJsArray(tonalOut.chords_progression);
-          const strengths = vectorToJsArray(tonalOut.chords_strength);
 
           if (!keyResult?.key && tonalOut.key_key) {
             keyResult = {
@@ -595,31 +744,104 @@
             };
           }
 
-          for (let i = 0; i < chords.length; i++) {
-            // Center of the analysis frame for accurate time alignment
-            const frameCenterTime = (readStart + i * HOP_SIZE + FRAME_SIZE / 2) / sampleRate;
-            if (frameCenterTime < coreStartSec || frameCenterTime >= coreEndSec) {
-              continue;
+          // Extract beat ticks specifically for this audio slice
+          chunkRhythmOut = essentia.RhythmExtractor2013(chunkVec);
+          const rawTicks = vectorToJsArray(chunkRhythmOut.ticks);
+          const cleanTicks = prepareBeatTicks(rawTicks, sliceDuration);
+
+          let chunkSucceededBeatSync = false;
+
+          if (
+            cleanTicks.length >= 4 &&
+            tonalOut.hpcp &&
+            typeof essentia.ChordsDetectionBeats === 'function'
+          ) {
+            try {
+              ticksVec = essentia.arrayToVector(new Float32Array(cleanTicks));
+              beatChordsOut = essentia.ChordsDetectionBeats(
+                tonalOut.hpcp,
+                ticksVec,
+                'interbeat_median',
+                HOP_SIZE,
+                sampleRate
+              );
+
+              const beatChords = vectorToJsArray(beatChordsOut.chords);
+              const beatStrengths = vectorToJsArray(beatChordsOut.strength);
+              const pairCount = Math.min(beatChords.length, cleanTicks.length - 1);
+
+              if (pairCount > 0) {
+                for (let b = 0; b < pairCount; b++) {
+                  const absStart = readStartSec + cleanTicks[b];
+                  const absEnd = readStartSec + cleanTicks[b + 1];
+                  const mid = (absStart + absEnd) / 2;
+
+                  if (mid < coreStartSec || mid >= coreEndSec) continue;
+
+                  const rawChord = typeof beatChords[b] === 'string' ? beatChords[b].trim() : '';
+                  const strength = Number.isFinite(beatStrengths[b]) ? beatStrengths[b] : 0;
+                  const label = !rawChord || rawChord === 'N' || strength <= 0 ? 'N.C.' : rawChord;
+
+                  allRawUnits.push({
+                    chord: label,
+                    startTime: Math.max(coreStartSec, absStart),
+                    endTime: Math.min(coreEndSec, absEnd),
+                    strength
+                  });
+                }
+                chunkSucceededBeatSync = true;
+                usedBeatSyncCount++;
+              }
+            } catch {
+              chunkSucceededBeatSync = false;
+            }
+          }
+
+          // Fallback for beatless / ambient passages: tight 0.8s window ChordsDetection
+          if (!chunkSucceededBeatSync) {
+            let chordsArr = [];
+            let strengthsArr = [];
+
+            if (tonalOut.hpcp && typeof essentia.ChordsDetection === 'function') {
+              tightChordsOut = essentia.ChordsDetection(tonalOut.hpcp, HOP_SIZE, sampleRate, 0.8);
+              chordsArr = vectorToJsArray(tightChordsOut.chords);
+              strengthsArr = vectorToJsArray(tightChordsOut.strength);
+            } else {
+              chordsArr = vectorToJsArray(tonalOut.chords_progression);
+              strengthsArr = vectorToJsArray(tonalOut.chords_strength);
             }
 
-            const rawChord = typeof chords[i] === 'string' ? chords[i].trim() : '';
-            const strength = Number.isFinite(strengths[i]) ? strengths[i] : 0;
-            const label = !rawChord || rawChord === 'N' || strength <= 0 ? 'N.C.' : rawChord;
+            const frameUnits = [];
+            for (let i = 0; i < chordsArr.length; i++) {
+              const t = readStartSec + (i * HOP_SIZE + FRAME_SIZE / 2) / sampleRate;
+              if (t < coreStartSec || t >= coreEndSec) continue;
+              const rawChord = typeof chordsArr[i] === 'string' ? chordsArr[i].trim() : '';
+              const strength = Number.isFinite(strengthsArr[i]) ? strengthsArr[i] : 0;
+              const label = !rawChord || rawChord === 'N' || strength <= 0 ? 'N.C.' : rawChord;
+              frameUnits.push({ time: t, chord: label, strength });
+            }
 
-            framePredictions.push({
-              time: frameCenterTime,
-              chord: label,
-              strength
-            });
+            allRawUnits.push(...smoothFrameFallback(frameUnits, coreStartSec, coreEndSec));
           }
         } finally {
           if (chunkVec) chunkVec.delete();
+          if (ticksVec) ticksVec.delete();
+          deleteEssentiaResult(chunkRhythmOut);
+          deleteEssentiaResult(beatChordsOut);
+          deleteEssentiaResult(tightChordsOut);
           deleteEssentiaResult(tonalOut);
         }
       }
 
-      const segments = buildChordSegments(framePredictions, duration);
-      renderAnalysisResults({ duration, bpmResult, keyResult, detectedTuningHz, segments });
+      const segments = stabilizeAndMergeSegments(allRawUnits, duration);
+      renderAnalysisResults({
+        duration,
+        bpmResult,
+        keyResult,
+        detectedTuningHz,
+        beatLocked: usedBeatSyncCount > 0,
+        segments
+      });
     } catch (err) {
       console.error(err);
       showAnalysisError(err?.message || 'An unexpected error occurred while analyzing the audio.');
@@ -753,10 +975,18 @@
 
   // --- Render Analysis Results ---
 
-  function renderAnalysisResults({ duration, bpmResult, keyResult, detectedTuningHz, segments }) {
+  function renderAnalysisResults({
+    duration,
+    bpmResult,
+    keyResult,
+    detectedTuningHz,
+    beatLocked,
+    segments
+  }) {
     currentSegments = segments;
     lastActiveIndex = -1;
-    analysisDurationBadge.textContent = `Duration: ${formatTime(duration)} • A=${detectedTuningHz.toFixed(1)}Hz`;
+    const modeLabel = beatLocked ? 'Beat-Synced' : 'Frame-Synced';
+    analysisDurationBadge.textContent = `${formatTime(duration)} • ${modeLabel} • A=${detectedTuningHz.toFixed(1)}Hz`;
 
     if (bpmResult?.bpm) {
       bpmValue.textContent = `${Math.round(bpmResult.bpm)} BPM`;
@@ -783,7 +1013,6 @@
     const harmonicSegments = segments.filter((s) => s.chord !== 'N.C.');
     segmentCountValue.textContent = String(harmonicSegments.length);
 
-    // Unique detected chords for guitar diagrams
     chordDiagramsGrid.innerHTML = '';
     const uniqueChords = [...new Set(harmonicSegments.map((s) => s.chord))];
 
@@ -815,7 +1044,6 @@
       }
     }
 
-    // Timestamped segments timeline
     chordTimeline.innerHTML = '';
     const hasHarmonic = harmonicSegments.length > 0;
     chordSegmentsEmpty.classList.toggle('hidden', hasHarmonic);
@@ -842,7 +1070,7 @@
         btn.addEventListener('click', () => {
           audioPlayer.currentTime = seg.startTime;
           audioPlayer.play().catch(() => {});
-          highlightActiveChordAtTime(seg.startTime + 0.01, true);
+          highlightActiveChordAtTime(seg.startTime, true);
         });
 
         chordTimeline.appendChild(btn);
@@ -853,17 +1081,17 @@
     resultsSection.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   }
 
-  // --- 60fps High-Precision Chord Playback Sync ---
+  // --- 60fps High-Precision Chord Playback Sync (with fixed getBoundingClientRect scroll) ---
 
-  function findSegmentIndexAtTime(currentTime) {
+  function findSegmentIndexAtTime(queryTime) {
     let low = 0;
     let high = currentSegments.length - 1;
     while (low <= high) {
       const mid = (low + high) >> 1;
       const seg = currentSegments[mid];
-      if (currentTime < seg.startTime) {
+      if (queryTime < seg.startTime) {
         high = mid - 1;
-      } else if (currentTime >= seg.endTime) {
+      } else if (queryTime >= seg.endTime) {
         low = mid + 1;
       } else {
         return mid;
@@ -872,11 +1100,30 @@
     return -1;
   }
 
-  function highlightActiveChordAtTime(currentTime, forceScroll = false) {
+  function scrollActiveButtonIntoView(activeButton) {
+    if (!activeButton || chordTimeline.scrollHeight <= chordTimeline.clientHeight) return;
+
+    const containerRect = chordTimeline.getBoundingClientRect();
+    const btnRect = activeButton.getBoundingClientRect();
+    const pad = 24;
+
+    // Only scroll if button is near/outside the visible window of #chordTimeline
+    if (btnRect.top < containerRect.top + pad || btnRect.bottom > containerRect.bottom - pad) {
+      const relativeTop = btnRect.top - containerRect.top + chordTimeline.scrollTop;
+      const centeredTop = relativeTop - chordTimeline.clientHeight / 2 + btnRect.height / 2;
+      chordTimeline.scrollTo({
+        top: Math.max(0, centeredTop),
+        behavior: 'smooth'
+      });
+    }
+  }
+
+  function highlightActiveChordAtTime(rawTime, forceUpdate = false) {
     if (currentSegments.length === 0) return;
 
-    const activeIdx = findSegmentIndexAtTime(currentTime);
-    if (activeIdx === lastActiveIndex && !forceScroll) return;
+    const adjustedTime = Math.max(0, rawTime - syncOffsetSec);
+    const activeIdx = findSegmentIndexAtTime(adjustedTime);
+    if (activeIdx === lastActiveIndex && !forceUpdate) return;
     lastActiveIndex = activeIdx;
 
     const segmentButtons = chordTimeline.querySelectorAll('.chord-segment');
@@ -888,17 +1135,8 @@
       if (isMatch) activeButton = btn;
     });
 
-    // Smoothly keep the active chord visible inside the timeline scroll container
-    if (activeButton && chordTimeline.scrollHeight > chordTimeline.clientHeight) {
-      const targetTop =
-        activeButton.offsetTop -
-        chordTimeline.offsetTop -
-        chordTimeline.clientHeight / 2 +
-        activeButton.clientHeight / 2;
-      chordTimeline.scrollTo({
-        top: Math.max(0, targetTop),
-        behavior: 'smooth'
-      });
+    if (activeButton) {
+      scrollActiveButtonIntoView(activeButton);
     }
 
     const activeSeg = activeIdx >= 0 ? currentSegments[activeIdx] : null;
