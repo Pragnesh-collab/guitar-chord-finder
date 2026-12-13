@@ -6,6 +6,7 @@
   const HOP_SIZE = 2048;
   const CHUNK_SECONDS = 60;
   const CHUNK_OVERLAP_SECONDS = 2;
+  const WAVEFORM_BARS = 110;
 
   // DOM References
   const engineStatus = document.getElementById('engineStatus');
@@ -27,9 +28,30 @@
   const analysisError = document.getElementById('analysisError');
   const analysisErrorText = document.getElementById('analysisErrorText');
 
+  // Detailed Custom Audio Player DOM
   const audioPlayerWrapper = document.getElementById('audioPlayerWrapper');
   const audioPlayer = document.getElementById('audioPlayer');
+  const playerTrackTitle = document.getElementById('playerTrackTitle');
+  const playerTechSpecs = document.getElementById('playerTechSpecs');
+  const playerChordLive = document.getElementById('playerChordLive');
+  const playerChordLiveText = document.getElementById('playerChordLiveText');
+  const waveformWrap = document.getElementById('waveformWrap');
+  const waveformCanvas = document.getElementById('waveformCanvas');
+  const waveformHoverTime = document.getElementById('waveformHoverTime');
+  const skipBackBtn = document.getElementById('skipBackBtn');
+  const playPauseBtn = document.getElementById('playPauseBtn');
+  const playIcon = document.getElementById('playIcon');
+  const pauseIcon = document.getElementById('pauseIcon');
+  const skipFwdBtn = document.getElementById('skipFwdBtn');
+  const playerTimeDisplay = document.getElementById('playerTimeDisplay');
+  const playerRemainDisplay = document.getElementById('playerRemainDisplay');
+  const speedButtons = document.querySelectorAll('.speed-btn');
+  const muteBtn = document.getElementById('muteBtn');
+  const volIcon = document.getElementById('volIcon');
+  const muteIcon = document.getElementById('muteIcon');
+  const volumeSlider = document.getElementById('volumeSlider');
 
+  // Results DOM
   const resultsSection = document.getElementById('resultsSection');
   const analysisDurationBadge = document.getElementById('analysisDurationBadge');
   const bpmValue = document.getElementById('bpmValue');
@@ -43,6 +65,7 @@
   const activeChordReadout = document.getElementById('activeChordReadout');
   const activeChordName = document.getElementById('activeChordName');
 
+  // YouTube DOM
   const youtubeForm = document.getElementById('youtubeForm');
   const youtubeUrlInput = document.getElementById('youtubeUrlInput');
   const clearYoutubeBtn = document.getElementById('clearYoutubeBtn');
@@ -56,12 +79,18 @@
   let essentiaInstance = null;
   let engineInitPromise = null;
   let selectedFile = null;
+  let selectionToken = 0;
   let currentObjectUrl = null;
   let isAnalyzing = false;
   let currentSegments = [];
   let lastActiveIndex = -1;
   let syncRafId = null;
   let syncOffsetSec = 0;
+
+  let cachedDecodedAudio = null;
+  let waveformPeaks = [];
+  let isScrubbingWaveform = false;
+  let lastVolumeBeforeMute = 1;
 
   // Standard beginner guitar chord voicings [E2, A2, D3, G3, B3, E4] (-1 = muted, 0 = open)
   const GUITAR_VOICINGS = {
@@ -115,7 +144,7 @@
     'F|Dm', 'Dm|F'
   ]);
 
-  // --- Sync Offset Fine-Tuner UI (injected into Timeline header) ---
+  // --- Sync Offset Fine-Tuner UI ---
   function mountSyncFineTuner() {
     const timelineHeader = activeChordReadout?.parentElement;
     if (!timelineHeader || document.getElementById('syncOffsetControls')) return;
@@ -175,7 +204,7 @@
   }
 
   function formatTime(seconds) {
-    const safe = Math.max(0, Math.floor(seconds));
+    const safe = Number.isFinite(seconds) ? Math.max(0, Math.floor(seconds)) : 0;
     const mins = Math.floor(safe / 60);
     const secs = safe % 60;
     return `${mins}:${secs.toString().padStart(2, '0')}`;
@@ -244,6 +273,265 @@
     }
   }
 
+  // --- Detailed Custom Audio Player Controls & Waveform ---
+
+  function preserveAudioPitch(el) {
+    if ('preservesPitch' in el) el.preservesPitch = true;
+    else if ('mozPreservesPitch' in el) el.mozPreservesPitch = true;
+    else if ('webkitPreservesPitch' in el) el.webkitPreservesPitch = true;
+  }
+
+  preserveAudioPitch(audioPlayer);
+
+  function computeWaveformPeaks(samples, barCount = WAVEFORM_BARS) {
+    if (!samples || samples.length === 0) return [];
+    const blockSize = Math.max(1, Math.floor(samples.length / barCount));
+    const peaks = new Array(barCount);
+    let maxPeak = 0.001;
+
+    for (let i = 0; i < barCount; i++) {
+      const start = i * blockSize;
+      const end = Math.min(samples.length, start + blockSize);
+      const step = Math.max(1, Math.floor((end - start) / 64));
+      let peak = 0;
+      for (let j = start; j < end; j += step) {
+        const abs = Math.abs(samples[j]);
+        if (abs > peak) peak = abs;
+      }
+      peaks[i] = peak;
+      if (peak > maxPeak) maxPeak = peak;
+    }
+
+    // Normalize nicely for clear visual dynamics
+    return peaks.map((p) => Math.max(0.08, Math.min(1, p / maxPeak)));
+  }
+
+  function drawWaveform() {
+    const rect = waveformWrap.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return;
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const targetW = Math.round(rect.width * dpr);
+    const targetH = Math.round(rect.height * dpr);
+
+    if (waveformCanvas.width !== targetW || waveformCanvas.height !== targetH) {
+      waveformCanvas.width = targetW;
+      waveformCanvas.height = targetH;
+    }
+
+    const ctx = waveformCanvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const w = rect.width;
+    const h = rect.height;
+    ctx.clearRect(0, 0, w, h);
+
+    const duration = Number.isFinite(audioPlayer.duration) && audioPlayer.duration > 0
+      ? audioPlayer.duration
+      : cachedDecodedAudio?.duration || 0;
+    const progress = duration > 0 ? Math.max(0, Math.min(1, audioPlayer.currentTime / duration)) : 0;
+
+    waveformWrap.setAttribute('aria-valuenow', String(Math.round(progress * 100)));
+
+    const bars = waveformPeaks.length > 0
+      ? waveformPeaks
+      : Array.from({ length: WAVEFORM_BARS }, (_, i) => 0.18 + 0.12 * Math.sin(i * 0.45));
+
+    const totalBars = bars.length;
+    const slotW = w / totalBars;
+    const barW = Math.max(2, slotW * 0.62);
+    const centerY = h / 2;
+    const maxBarH = h - 14;
+
+    for (let i = 0; i < totalBars; i++) {
+      const barCenterRatio = (i + 0.5) / totalBars;
+      const barH = Math.max(4, bars[i] * maxBarH);
+      const x = i * slotW + (slotW - barW) / 2;
+      const y = centerY - barH / 2;
+
+      ctx.fillStyle = barCenterRatio <= progress ? '#f59e0b' : '#3a485c';
+      if (typeof ctx.roundRect === 'function') {
+        ctx.beginPath();
+        ctx.roundRect(x, y, barW, barH, Math.min(3, barW / 2));
+        ctx.fill();
+      } else {
+        ctx.fillRect(x, y, barW, barH);
+      }
+    }
+
+    // Playhead needle
+    if (duration > 0) {
+      const playX = Math.max(1, Math.min(w - 1, progress * w));
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(playX - 1, 4, 2, h - 8);
+    }
+  }
+
+  function updatePlayerTimeReadout() {
+    const current = audioPlayer.currentTime || 0;
+    const duration = Number.isFinite(audioPlayer.duration) && audioPlayer.duration > 0
+      ? audioPlayer.duration
+      : cachedDecodedAudio?.duration || 0;
+    const remaining = Math.max(0, duration - current);
+
+    playerTimeDisplay.textContent = `${formatTime(current)} / ${formatTime(duration)}`;
+    playerRemainDisplay.textContent = `-${formatTime(remaining)}`;
+  }
+
+  function updatePlayPauseIcons() {
+    const isPlaying = !audioPlayer.paused && !audioPlayer.ended;
+    playIcon.classList.toggle('hidden', isPlaying);
+    pauseIcon.classList.toggle('hidden', !isPlaying);
+    playPauseBtn.setAttribute('aria-label', isPlaying ? 'Pause' : 'Play');
+  }
+
+  function updateVolumeIcons() {
+    const muted = audioPlayer.muted || audioPlayer.volume === 0;
+    volIcon.classList.toggle('hidden', muted);
+    muteIcon.classList.toggle('hidden', !muted);
+  }
+
+  function renderTechSpecChips(chips) {
+    playerTechSpecs.innerHTML = '';
+    for (const text of chips) {
+      const span = document.createElement('span');
+      span.className = 'spec-chip';
+      span.textContent = text;
+      playerTechSpecs.appendChild(span);
+    }
+  }
+
+  function seekToClientX(clientX) {
+    const duration = Number.isFinite(audioPlayer.duration) && audioPlayer.duration > 0
+      ? audioPlayer.duration
+      : cachedDecodedAudio?.duration || 0;
+    if (duration <= 0) return;
+
+    const rect = waveformWrap.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    audioPlayer.currentTime = ratio * duration;
+    updatePlayerTimeReadout();
+    drawWaveform();
+    highlightActiveChordAtTime(audioPlayer.currentTime, true);
+  }
+
+  waveformWrap.addEventListener('pointerdown', (e) => {
+    isScrubbingWaveform = true;
+    waveformWrap.setPointerCapture(e.pointerId);
+    seekToClientX(e.clientX);
+  });
+
+  waveformWrap.addEventListener('pointermove', (e) => {
+    const rect = waveformWrap.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const duration = Number.isFinite(audioPlayer.duration) && audioPlayer.duration > 0
+      ? audioPlayer.duration
+      : cachedDecodedAudio?.duration || 0;
+
+    if (duration > 0) {
+      waveformHoverTime.textContent = formatTime(ratio * duration);
+      waveformHoverTime.style.left = `${Math.max(24, Math.min(rect.width - 24, e.clientX - rect.left))}px`;
+      waveformHoverTime.classList.remove('hidden');
+    }
+
+    if (isScrubbingWaveform) {
+      seekToClientX(e.clientX);
+    }
+  });
+
+  waveformWrap.addEventListener('pointerup', (e) => {
+    if (isScrubbingWaveform) {
+      isScrubbingWaveform = false;
+      waveformWrap.releasePointerCapture(e.pointerId);
+    }
+  });
+
+  waveformWrap.addEventListener('pointerleave', () => {
+    waveformHoverTime.classList.add('hidden');
+  });
+
+  waveformWrap.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      audioPlayer.currentTime = Math.max(0, audioPlayer.currentTime - 5);
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      audioPlayer.currentTime = Math.min(audioPlayer.duration || 0, audioPlayer.currentTime + 5);
+    }
+  });
+
+  playPauseBtn.addEventListener('click', () => {
+    if (!audioPlayer.src) return;
+    if (audioPlayer.paused || audioPlayer.ended) {
+      audioPlayer.play().catch(() => {});
+    } else {
+      audioPlayer.pause();
+    }
+  });
+
+  skipBackBtn.addEventListener('click', () => {
+    audioPlayer.currentTime = Math.max(0, (audioPlayer.currentTime || 0) - 5);
+    updatePlayerTimeReadout();
+    drawWaveform();
+    highlightActiveChordAtTime(audioPlayer.currentTime, true);
+  });
+
+  skipFwdBtn.addEventListener('click', () => {
+    const dur = audioPlayer.duration || cachedDecodedAudio?.duration || 0;
+    audioPlayer.currentTime = Math.min(dur, (audioPlayer.currentTime || 0) + 5);
+    updatePlayerTimeReadout();
+    drawWaveform();
+    highlightActiveChordAtTime(audioPlayer.currentTime, true);
+  });
+
+  speedButtons.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const speed = Number(btn.dataset.speed) || 1;
+      audioPlayer.playbackRate = speed;
+      preserveAudioPitch(audioPlayer);
+      speedButtons.forEach((b) => b.classList.toggle('active', b === btn));
+    });
+  });
+
+  volumeSlider.addEventListener('input', () => {
+    const val = Number(volumeSlider.value);
+    audioPlayer.volume = val;
+    audioPlayer.muted = val === 0;
+    if (val > 0) lastVolumeBeforeMute = val;
+    updateVolumeIcons();
+  });
+
+  muteBtn.addEventListener('click', () => {
+    if (audioPlayer.muted || audioPlayer.volume === 0) {
+      audioPlayer.muted = false;
+      audioPlayer.volume = lastVolumeBeforeMute || 1;
+      volumeSlider.value = String(audioPlayer.volume);
+    } else {
+      lastVolumeBeforeMute = audioPlayer.volume || 1;
+      audioPlayer.muted = true;
+      volumeSlider.value = '0';
+    }
+    updateVolumeIcons();
+  });
+
+  // Spacebar play/pause when player is visible and user isn't typing in an input
+  document.addEventListener('keydown', (e) => {
+    if (
+      e.code === 'Space' &&
+      !audioPlayerWrapper.classList.contains('hidden') &&
+      !['INPUT', 'TEXTAREA', 'BUTTON'].includes(document.activeElement?.tagName)
+    ) {
+      e.preventDefault();
+      playPauseBtn.click();
+    }
+  });
+
+  if (typeof ResizeObserver !== 'undefined') {
+    new ResizeObserver(() => drawWaveform()).observe(waveformWrap);
+  } else {
+    window.addEventListener('resize', drawWaveform);
+  }
+
   // --- Essentia.js WASM Initialization ---
 
   async function initEssentia() {
@@ -279,6 +567,96 @@
     initEssentia().catch((err) => showAnalysisError(err.message));
   });
 
+  // --- Audio Decoding, Downmixing & 44.1 kHz Resampling ---
+
+  async function decodeAndPrepareMono44100(file) {
+    const arrayBuffer = await file.arrayBuffer();
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) {
+      throw new Error('Web Audio API is not supported in this browser.');
+    }
+
+    const audioCtx = new AudioCtx();
+    let decoded;
+    try {
+      decoded = await audioCtx.decodeAudioData(arrayBuffer);
+    } catch {
+      throw new Error(
+        'Could not decode this audio file. Make sure it is a valid, uncorrupted MP3 or WAV file.'
+      );
+    } finally {
+      await audioCtx.close().catch(() => {});
+    }
+
+    if (!decoded || decoded.duration < 1) {
+      throw new Error('Audio is too short to analyze (minimum ~1 second required).');
+    }
+
+    const channels = decoded.numberOfChannels;
+    const origSampleRate = decoded.sampleRate;
+    const mono = new Float32Array(decoded.length);
+    for (let ch = 0; ch < channels; ch++) {
+      const channelData = decoded.getChannelData(ch);
+      for (let i = 0; i < decoded.length; i++) {
+        mono[i] += channelData[i] / channels;
+      }
+    }
+
+    if (origSampleRate === TARGET_SAMPLE_RATE) {
+      return {
+        file,
+        samples: mono,
+        duration: decoded.duration,
+        sampleRate: TARGET_SAMPLE_RATE,
+        origSampleRate,
+        channels
+      };
+    }
+
+    const OfflineCtx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    const targetLength = Math.max(1, Math.round(decoded.duration * TARGET_SAMPLE_RATE));
+    const offlineCtx = new OfflineCtx(1, targetLength, TARGET_SAMPLE_RATE);
+    const monoBuffer = offlineCtx.createBuffer(1, mono.length, origSampleRate);
+    monoBuffer.getChannelData(0).set(mono);
+
+    const src = offlineCtx.createBufferSource();
+    src.buffer = monoBuffer;
+    src.connect(offlineCtx.destination);
+    src.start(0);
+
+    const resampledBuffer = await offlineCtx.startRendering();
+    return {
+      file,
+      samples: resampledBuffer.getChannelData(0),
+      duration: decoded.duration,
+      sampleRate: TARGET_SAMPLE_RATE,
+      origSampleRate,
+      channels
+    };
+  }
+
+  async function preparePlayerPreview(file, token) {
+    try {
+      const decoded = await decodeAndPrepareMono44100(file);
+      if (token !== selectionToken) return;
+
+      cachedDecodedAudio = decoded;
+      waveformPeaks = computeWaveformPeaks(decoded.samples, WAVEFORM_BARS);
+
+      const ext = file.name.split('.').pop().toUpperCase();
+      const chLabel = decoded.channels === 1 ? 'Mono' : decoded.channels === 2 ? 'Stereo' : `${decoded.channels}ch`;
+      const srLabel = `${(decoded.origSampleRate / 1000).toFixed(1)} kHz`;
+      renderTechSpecChips([ext, formatBytes(file.size), chLabel, srLabel, formatTime(decoded.duration)]);
+
+      updatePlayerTimeReadout();
+      drawWaveform();
+    } catch {
+      if (token !== selectionToken) return;
+      renderTechSpecChips([file.name.split('.').pop().toUpperCase(), formatBytes(file.size)]);
+      drawWaveform();
+    }
+  }
+
   // --- File Selection & Validation ---
 
   function isSupportedAudioFile(file) {
@@ -304,12 +682,16 @@
 
   function clearSelectedFile() {
     if (isAnalyzing) return;
+    selectionToken++;
     stopSyncLoop();
     selectedFile = null;
+    cachedDecodedAudio = null;
+    waveformPeaks = [];
     lastActiveIndex = -1;
     audioFileInput.value = '';
     selectedFileBar.classList.add('hidden');
     audioPlayerWrapper.classList.add('hidden');
+    playerChordLive.classList.add('hidden');
     resultsSection.classList.add('hidden');
     activeChordReadout.classList.add('hidden');
     chordDiagramsGrid.innerHTML = '';
@@ -321,8 +703,14 @@
       URL.revokeObjectURL(currentObjectUrl);
       currentObjectUrl = null;
     }
+    audioPlayer.pause();
+    audioPlayer.playbackRate = 1;
+    speedButtons.forEach((b) => b.classList.toggle('active', b.dataset.speed === '1'));
     audioPlayer.removeAttribute('src');
     audioPlayer.load();
+    updatePlayPauseIcons();
+    updatePlayerTimeReadout();
+    drawWaveform();
   }
 
   function handleFileSelection(file) {
@@ -340,8 +728,12 @@
       return;
     }
 
+    const token = ++selectionToken;
     selectedFile = file;
+    cachedDecodedAudio = null;
+    waveformPeaks = [];
     lastActiveIndex = -1;
+
     fileNameLabel.textContent = file.name;
     fileInfoLabel.textContent = `${formatBytes(file.size)} • Ready to analyze locally`;
     selectedFileBar.classList.remove('hidden');
@@ -352,11 +744,23 @@
     }
     currentObjectUrl = URL.createObjectURL(file);
     audioPlayer.src = currentObjectUrl;
+    audioPlayer.playbackRate = 1;
+    preserveAudioPitch(audioPlayer);
+    speedButtons.forEach((b) => b.classList.toggle('active', b.dataset.speed === '1'));
+
+    playerTrackTitle.textContent = file.name;
+    renderTechSpecChips([file.name.split('.').pop().toUpperCase(), formatBytes(file.size), 'Loading waveform…']);
+    playerChordLive.classList.add('hidden');
     audioPlayerWrapper.classList.remove('hidden');
 
     resultsSection.classList.add('hidden');
     activeChordReadout.classList.add('hidden');
     currentSegments = [];
+
+    updatePlayPauseIcons();
+    updatePlayerTimeReadout();
+    drawWaveform();
+    preparePlayerPreview(file, token);
   }
 
   dropZone.addEventListener('click', () => {
@@ -394,63 +798,6 @@
 
   clearFileBtn.addEventListener('click', clearSelectedFile);
 
-  // --- Audio Decoding, Downmixing & 44.1 kHz Resampling ---
-
-  async function decodeAndPrepareMono44100(file) {
-    const arrayBuffer = await file.arrayBuffer();
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    if (!AudioCtx) {
-      throw new Error('Web Audio API is not supported in this browser.');
-    }
-
-    const audioCtx = new AudioCtx();
-    let decoded;
-    try {
-      decoded = await audioCtx.decodeAudioData(arrayBuffer);
-    } catch {
-      throw new Error(
-        'Could not decode this audio file. Make sure it is a valid, uncorrupted MP3 or WAV file.'
-      );
-    } finally {
-      await audioCtx.close().catch(() => {});
-    }
-
-    if (!decoded || decoded.duration < 1) {
-      throw new Error('Audio is too short to analyze (minimum ~1 second required).');
-    }
-
-    const channels = decoded.numberOfChannels;
-    const mono = new Float32Array(decoded.length);
-    for (let ch = 0; ch < channels; ch++) {
-      const channelData = decoded.getChannelData(ch);
-      for (let i = 0; i < decoded.length; i++) {
-        mono[i] += channelData[i] / channels;
-      }
-    }
-
-    if (decoded.sampleRate === TARGET_SAMPLE_RATE) {
-      return { samples: mono, duration: decoded.duration, sampleRate: TARGET_SAMPLE_RATE };
-    }
-
-    const OfflineCtx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
-    const targetLength = Math.max(1, Math.round(decoded.duration * TARGET_SAMPLE_RATE));
-    const offlineCtx = new OfflineCtx(1, targetLength, TARGET_SAMPLE_RATE);
-    const monoBuffer = offlineCtx.createBuffer(1, mono.length, decoded.sampleRate);
-    monoBuffer.getChannelData(0).set(mono);
-
-    const src = offlineCtx.createBufferSource();
-    src.buffer = monoBuffer;
-    src.connect(offlineCtx.destination);
-    src.start(0);
-
-    const resampledBuffer = await offlineCtx.startRendering();
-    return {
-      samples: resampledBuffer.getChannelData(0),
-      duration: decoded.duration,
-      sampleRate: TARGET_SAMPLE_RATE
-    };
-  }
-
   function computeRms(samples) {
     if (!samples || samples.length === 0) return 0;
     const stride = Math.max(1, Math.floor(samples.length / 200000));
@@ -478,7 +825,6 @@
       .filter((t) => Number.isFinite(t) && t >= 0.02 && t <= sliceDuration - 0.05)
       .sort((a, b) => a - b);
 
-    // Filter out duplicate/too-close ticks (< 0.22s apart)
     const clean = [];
     for (const t of sorted) {
       if (clean.length === 0 || t - clean[clean.length - 1] >= 0.22) {
@@ -488,7 +834,6 @@
 
     if (clean.length < 4) return [];
 
-    // Estimate median inter-beat interval
     const diffs = [];
     for (let i = 1; i < clean.length; i++) {
       const d = clean[i] - clean[i - 1];
@@ -498,7 +843,6 @@
     diffs.sort((a, b) => a - b);
     const medianBeat = diffs[Math.floor(diffs.length / 2)];
 
-    // Extrapolate beat grid to start and end of slice so edge beats aren't dropped
     while (clean[0] - medianBeat >= 0.02) {
       clean.unshift(clean[0] - medianBeat);
     }
@@ -521,7 +865,6 @@
   function stabilizeAndMergeSegments(rawUnits, totalDuration) {
     if (rawUnits.length === 0) return [];
 
-    // Sort chronologically & close micro-gaps cleanly
     const ordered = rawUnits
       .slice()
       .sort((a, b) => a.startTime - b.startTime)
@@ -533,8 +876,6 @@
     }
     ordered[ordered.length - 1].endTime = totalDuration;
 
-    // Pass 1: Suppress isolated 1-beat / short-blip islands (A -> B -> A)
-    // This eliminates false transition jerks like G -> Em -> G while keeping real changes cut-to-cut.
     const stabilized = ordered.map((u) => ({ ...u }));
     for (let i = 1; i < stabilized.length - 1; i++) {
       const prev = stabilized[i - 1];
@@ -556,7 +897,6 @@
       }
     }
 
-    // Pass 2: Merge consecutive identical chords into crisp cut-to-cut segments
     const merged = [];
     for (const unit of stabilized) {
       const last = merged[merged.length - 1];
@@ -572,7 +912,6 @@
       }
     }
 
-    // Pass 3: Clean up any tiny sub-0.3s leftover segment into its stronger neighbor
     const finalSegments = [];
     for (let i = 0; i < merged.length; i++) {
       const seg = merged[i];
@@ -640,15 +979,22 @@
       await yieldToUi();
       const essentia = await initEssentia();
 
-      setLoadingState(true, 'Decoding audio in browser…', 16);
-      await yieldToUi();
-      const { samples, duration, sampleRate } = await decodeAndPrepareMono44100(file);
+      let prepared = cachedDecodedAudio?.file === file ? cachedDecodedAudio : null;
+      if (!prepared) {
+        setLoadingState(true, 'Decoding audio in browser…', 16);
+        await yieldToUi();
+        prepared = await decodeAndPrepareMono44100(file);
+        cachedDecodedAudio = prepared;
+        waveformPeaks = computeWaveformPeaks(prepared.samples, WAVEFORM_BARS);
+        drawWaveform();
+      }
+
+      const { samples, duration, sampleRate } = prepared;
 
       if (computeRms(samples) < 1e-5) {
         throw new Error('The audio file appears to be silent.');
       }
 
-      // 1. Estimate global BPM, Key & Tuning Frequency
       setLoadingState(true, 'Calibrating tuning, BPM & song key…', 28);
       await yieldToUi();
 
@@ -695,7 +1041,6 @@
         deleteEssentiaResult(keyOut);
       }
 
-      // 2. Beat-synchronized HPCP chord detection across chunks
       const stepSamples = CHUNK_SECONDS * sampleRate;
       const padSamples = CHUNK_OVERLAP_SECONDS * sampleRate;
       const totalChunks = Math.max(1, Math.ceil(samples.length / stepSamples));
@@ -744,7 +1089,6 @@
             };
           }
 
-          // Extract beat ticks specifically for this audio slice
           chunkRhythmOut = essentia.RhythmExtractor2013(chunkVec);
           const rawTicks = vectorToJsArray(chunkRhythmOut.ticks);
           const cleanTicks = prepareBeatTicks(rawTicks, sliceDuration);
@@ -797,7 +1141,6 @@
             }
           }
 
-          // Fallback for beatless / ambient passages: tight 0.8s window ChordsDetection
           if (!chunkSucceededBeatSync) {
             let chordsArr = [];
             let strengthsArr = [];
@@ -1070,18 +1413,22 @@
         btn.addEventListener('click', () => {
           audioPlayer.currentTime = seg.startTime;
           audioPlayer.play().catch(() => {});
+          updatePlayerTimeReadout();
+          drawWaveform();
           highlightActiveChordAtTime(seg.startTime, true);
         });
 
         chordTimeline.appendChild(btn);
       });
+
+      highlightActiveChordAtTime(audioPlayer.currentTime, true);
     }
 
     resultsSection.classList.remove('hidden');
     resultsSection.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   }
 
-  // --- 60fps High-Precision Chord Playback Sync (with fixed getBoundingClientRect scroll) ---
+  // --- 60fps High-Precision Chord & Waveform Sync ---
 
   function findSegmentIndexAtTime(queryTime) {
     let low = 0;
@@ -1107,7 +1454,6 @@
     const btnRect = activeButton.getBoundingClientRect();
     const pad = 24;
 
-    // Only scroll if button is near/outside the visible window of #chordTimeline
     if (btnRect.top < containerRect.top + pad || btnRect.bottom > containerRect.bottom - pad) {
       const relativeTop = btnRect.top - containerRect.top + chordTimeline.scrollTop;
       const centeredTop = relativeTop - chordTimeline.clientHeight / 2 + btnRect.height / 2;
@@ -1146,10 +1492,14 @@
         : null;
 
     if (activeSeg) {
-      activeChordReadout.classList.remove('hidden');
-      activeChordName.textContent = nextSeg
+      const displayStr = nextSeg
         ? `${activeSeg.chord}  →  Next: ${nextSeg.chord}`
         : activeSeg.chord;
+      activeChordReadout.classList.remove('hidden');
+      activeChordName.textContent = displayStr;
+
+      playerChordLive.classList.remove('hidden');
+      playerChordLiveText.textContent = displayStr;
     }
 
     const diagramCards = chordDiagramsGrid.querySelectorAll('.diagram-card');
@@ -1161,25 +1511,57 @@
   function startSyncLoop() {
     stopSyncLoop();
     const tick = () => {
+      updatePlayerTimeReadout();
+      drawWaveform();
       highlightActiveChordAtTime(audioPlayer.currentTime);
+
       if (!audioPlayer.paused && !audioPlayer.ended) {
         syncRafId = requestAnimationFrame(tick);
       } else {
         syncRafId = null;
+        updatePlayPauseIcons();
       }
     };
     syncRafId = requestAnimationFrame(tick);
   }
 
-  audioPlayer.addEventListener('play', startSyncLoop);
-  audioPlayer.addEventListener('playing', startSyncLoop);
-  audioPlayer.addEventListener('pause', stopSyncLoop);
-  audioPlayer.addEventListener('ended', stopSyncLoop);
+  audioPlayer.addEventListener('loadedmetadata', () => {
+    updatePlayerTimeReadout();
+    drawWaveform();
+  });
+
+  audioPlayer.addEventListener('play', () => {
+    updatePlayPauseIcons();
+    startSyncLoop();
+  });
+
+  audioPlayer.addEventListener('playing', () => {
+    updatePlayPauseIcons();
+    startSyncLoop();
+  });
+
+  audioPlayer.addEventListener('pause', () => {
+    stopSyncLoop();
+    updatePlayPauseIcons();
+  });
+
+  audioPlayer.addEventListener('ended', () => {
+    stopSyncLoop();
+    updatePlayPauseIcons();
+    updatePlayerTimeReadout();
+    drawWaveform();
+  });
+
   audioPlayer.addEventListener('seeked', () => {
+    updatePlayerTimeReadout();
+    drawWaveform();
     highlightActiveChordAtTime(audioPlayer.currentTime, true);
   });
+
   audioPlayer.addEventListener('timeupdate', () => {
     if (audioPlayer.paused) {
+      updatePlayerTimeReadout();
+      drawWaveform();
       highlightActiveChordAtTime(audioPlayer.currentTime);
     }
   });
