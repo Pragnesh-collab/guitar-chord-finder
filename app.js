@@ -4,7 +4,8 @@
   const TARGET_SAMPLE_RATE = 44100;
   const FRAME_SIZE = 4096;
   const HOP_SIZE = 2048;
-  const CHUNK_SECONDS = 45;
+  const CHUNK_SECONDS = 60;
+  const CHUNK_OVERLAP_SECONDS = 2;
 
   // DOM References
   const engineStatus = document.getElementById('engineStatus');
@@ -58,43 +59,45 @@
   let currentObjectUrl = null;
   let isAnalyzing = false;
   let currentSegments = [];
+  let lastActiveIndex = -1;
+  let syncRafId = null;
 
   // Standard beginner guitar chord voicings [E2, A2, D3, G3, B3, E4] (-1 = muted, 0 = open)
   const GUITAR_VOICINGS = {
-    C:   { frets: [-1, 3, 2, 0, 1, 0], baseFret: 1 },
-    Cm:  { frets: [-1, 3, 5, 5, 4, 3], baseFret: 3, barre: 3 },
+    C:     { frets: [-1, 3, 2, 0, 1, 0], baseFret: 1 },
+    Cm:    { frets: [-1, 3, 5, 5, 4, 3], baseFret: 3, barre: 3 },
     'C#':  { frets: [-1, 4, 6, 6, 6, 4], baseFret: 4, barre: 4 },
     'C#m': { frets: [-1, 4, 6, 6, 5, 4], baseFret: 4, barre: 4 },
-    Db:  { frets: [-1, 4, 6, 6, 6, 4], baseFret: 4, barre: 4 },
-    Dbm: { frets: [-1, 4, 6, 6, 5, 4], baseFret: 4, barre: 4 },
-    D:   { frets: [-1, -1, 0, 2, 3, 2], baseFret: 1 },
-    Dm:  { frets: [-1, -1, 0, 2, 3, 1], baseFret: 1 },
-    Eb:  { frets: [-1, 6, 8, 8, 8, 6], baseFret: 6, barre: 6 },
-    Ebm: { frets: [-1, 6, 8, 8, 7, 6], baseFret: 6, barre: 6 },
+    Db:    { frets: [-1, 4, 6, 6, 6, 4], baseFret: 4, barre: 4 },
+    Dbm:   { frets: [-1, 4, 6, 6, 5, 4], baseFret: 4, barre: 4 },
+    D:     { frets: [-1, -1, 0, 2, 3, 2], baseFret: 1 },
+    Dm:    { frets: [-1, -1, 0, 2, 3, 1], baseFret: 1 },
+    Eb:    { frets: [-1, 6, 8, 8, 8, 6], baseFret: 6, barre: 6 },
+    Ebm:   { frets: [-1, 6, 8, 8, 7, 6], baseFret: 6, barre: 6 },
     'D#':  { frets: [-1, 6, 8, 8, 8, 6], baseFret: 6, barre: 6 },
     'D#m': { frets: [-1, 6, 8, 8, 7, 6], baseFret: 6, barre: 6 },
-    E:   { frets: [0, 2, 2, 1, 0, 0], baseFret: 1 },
-    Em:  { frets: [0, 2, 2, 0, 0, 0], baseFret: 1 },
-    F:   { frets: [1, 3, 3, 2, 1, 1], baseFret: 1, barre: 1 },
-    Fm:  { frets: [1, 3, 3, 1, 1, 1], baseFret: 1, barre: 1 },
+    E:     { frets: [0, 2, 2, 1, 0, 0], baseFret: 1 },
+    Em:    { frets: [0, 2, 2, 0, 0, 0], baseFret: 1 },
+    F:     { frets: [1, 3, 3, 2, 1, 1], baseFret: 1, barre: 1 },
+    Fm:    { frets: [1, 3, 3, 1, 1, 1], baseFret: 1, barre: 1 },
     'F#':  { frets: [2, 4, 4, 3, 2, 2], baseFret: 2, barre: 2 },
     'F#m': { frets: [2, 4, 4, 2, 2, 2], baseFret: 2, barre: 2 },
-    Gb:  { frets: [2, 4, 4, 3, 2, 2], baseFret: 2, barre: 2 },
-    Gbm: { frets: [2, 4, 4, 2, 2, 2], baseFret: 2, barre: 2 },
-    G:   { frets: [3, 2, 0, 0, 0, 3], baseFret: 1 },
-    Gm:  { frets: [3, 5, 5, 3, 3, 3], baseFret: 3, barre: 3 },
-    Ab:  { frets: [4, 6, 6, 5, 4, 4], baseFret: 4, barre: 4 },
-    Abm: { frets: [4, 6, 6, 4, 4, 4], baseFret: 4, barre: 4 },
+    Gb:    { frets: [2, 4, 4, 3, 2, 2], baseFret: 2, barre: 2 },
+    Gbm:   { frets: [2, 4, 4, 2, 2, 2], baseFret: 2, barre: 2 },
+    G:     { frets: [3, 2, 0, 0, 0, 3], baseFret: 1 },
+    Gm:    { frets: [3, 5, 5, 3, 3, 3], baseFret: 3, barre: 3 },
+    Ab:    { frets: [4, 6, 6, 5, 4, 4], baseFret: 4, barre: 4 },
+    Abm:   { frets: [4, 6, 6, 4, 4, 4], baseFret: 4, barre: 4 },
     'G#':  { frets: [4, 6, 6, 5, 4, 4], baseFret: 4, barre: 4 },
     'G#m': { frets: [4, 6, 6, 4, 4, 4], baseFret: 4, barre: 4 },
-    A:   { frets: [-1, 0, 2, 2, 2, 0], baseFret: 1 },
-    Am:  { frets: [-1, 0, 2, 2, 1, 0], baseFret: 1 },
-    Bb:  { frets: [-1, 1, 3, 3, 3, 1], baseFret: 1, barre: 1 },
-    Bbm: { frets: [-1, 1, 3, 3, 2, 1], baseFret: 1, barre: 1 },
+    A:     { frets: [-1, 0, 2, 2, 2, 0], baseFret: 1 },
+    Am:    { frets: [-1, 0, 2, 2, 1, 0], baseFret: 1 },
+    Bb:    { frets: [-1, 1, 3, 3, 3, 1], baseFret: 1, barre: 1 },
+    Bbm:   { frets: [-1, 1, 3, 3, 2, 1], baseFret: 1, barre: 1 },
     'A#':  { frets: [-1, 1, 3, 3, 3, 1], baseFret: 1, barre: 1 },
     'A#m': { frets: [-1, 1, 3, 3, 2, 1], baseFret: 1, barre: 1 },
-    B:   { frets: [-1, 2, 4, 4, 4, 2], baseFret: 2, barre: 2 },
-    Bm:  { frets: [-1, 2, 4, 4, 3, 2], baseFret: 2, barre: 2 }
+    B:     { frets: [-1, 2, 4, 4, 4, 2], baseFret: 2, barre: 2 },
+    Bm:    { frets: [-1, 2, 4, 4, 3, 2], baseFret: 2, barre: 2 }
   };
 
   // --- Utilities ---
@@ -144,7 +147,6 @@
     clearFileBtn.disabled = active;
   }
 
-  // Safely convert Emscripten VectorFloat / VectorString into a plain JS array
   function vectorToJsArray(vec) {
     if (!vec) return [];
     if (Array.isArray(vec) || ArrayBuffer.isView(vec)) {
@@ -225,9 +227,18 @@
     return validExt && validMime;
   }
 
+  function stopSyncLoop() {
+    if (syncRafId !== null) {
+      cancelAnimationFrame(syncRafId);
+      syncRafId = null;
+    }
+  }
+
   function clearSelectedFile() {
     if (isAnalyzing) return;
+    stopSyncLoop();
     selectedFile = null;
+    lastActiveIndex = -1;
     audioFileInput.value = '';
     selectedFileBar.classList.add('hidden');
     audioPlayerWrapper.classList.add('hidden');
@@ -248,6 +259,7 @@
 
   function handleFileSelection(file) {
     if (isAnalyzing) return;
+    stopSyncLoop();
     hideAnalysisError();
 
     if (!isSupportedAudioFile(file)) {
@@ -261,6 +273,7 @@
     }
 
     selectedFile = file;
+    lastActiveIndex = -1;
     fileNameLabel.textContent = file.name;
     fileInfoLabel.textContent = `${formatBytes(file.size)} • Ready to analyze locally`;
     selectedFileBar.classList.remove('hidden');
@@ -338,7 +351,6 @@
       throw new Error('Audio is too short to analyze (minimum ~1 second required).');
     }
 
-    // Downmix all channels to mono Float32Array
     const channels = decoded.numberOfChannels;
     const mono = new Float32Array(decoded.length);
     for (let ch = 0; ch < channels; ch++) {
@@ -348,7 +360,6 @@
       }
     }
 
-    // Essentia RhythmExtractor2013 & TonalExtractor expect 44100 Hz
     if (decoded.sampleRate === TARGET_SAMPLE_RATE) {
       return { samples: mono, duration: decoded.duration, sampleRate: TARGET_SAMPLE_RATE };
     }
@@ -392,65 +403,88 @@
     return samples.subarray(start, start + maxSamples);
   }
 
-  // --- Chord Post-Processing (Strictly derived from Essentia frame predictions) ---
+  // --- Strength-Weighted Chord Smoothing & Segment Aggregation ---
 
-  function buildChordSegments(framePredictions, hopSize, sampleRate, totalDuration) {
+  function buildChordSegments(framePredictions, totalDuration) {
     if (framePredictions.length === 0) return [];
 
-    // 1. Light local majority smoothing (radius = 4 frames ≈ ±0.19s) to reduce single-frame jitter
-    const radius = 4;
+    // 1. Strength-weighted sliding window vote (radius = 5 frames ≈ ±0.23s)
+    const radius = 5;
     const smoothed = new Array(framePredictions.length);
+
     for (let i = 0; i < framePredictions.length; i++) {
-      const counts = new Map();
+      const weights = new Map();
       const start = Math.max(0, i - radius);
       const end = Math.min(framePredictions.length - 1, i + radius);
+
       for (let j = start; j <= end; j++) {
-        const label = framePredictions[j].chord;
-        counts.set(label, (counts.get(label) || 0) + 1);
+        const frame = framePredictions[j];
+        const distDecay = 1 - Math.abs(j - i) / (radius + 2);
+        const w =
+          frame.chord === 'N.C.'
+            ? 0.35 * distDecay
+            : Math.max(0.15, frame.strength) * distDecay;
+        weights.set(frame.chord, (weights.get(frame.chord) || 0) + w);
       }
+
       let bestLabel = framePredictions[i].chord;
-      let bestCount = -1;
-      for (const [label, count] of counts.entries()) {
-        if (count > bestCount) {
-          bestCount = count;
+      let bestWeight = -1;
+      for (const [label, weight] of weights.entries()) {
+        if (weight > bestWeight) {
+          bestWeight = weight;
           bestLabel = label;
         }
       }
       smoothed[i] = bestLabel;
     }
 
-    // 2. Group consecutive identical chords into timestamped segments
-    const frameDuration = hopSize / sampleRate;
-    const segments = [];
-
+    // 2. Group consecutive frames into timestamped segments
+    const rawSegments = [];
     for (let i = 0; i < smoothed.length; i++) {
       const chord = smoothed[i];
-      const frameStart = framePredictions[i].time;
-      const frameEnd = Math.min(totalDuration, frameStart + frameDuration);
+      const startTime = i === 0 ? 0 : framePredictions[i].time;
+      const nextTime =
+        i + 1 < framePredictions.length ? framePredictions[i + 1].time : totalDuration;
 
-      const last = segments[segments.length - 1];
+      const last = rawSegments[rawSegments.length - 1];
       if (last && last.chord === chord) {
-        last.endTime = frameEnd;
+        last.endTime = nextTime;
       } else {
-        segments.push({
-          chord,
-          startTime: frameStart,
-          endTime: frameEnd
-        });
+        rawSegments.push({ chord, startTime, endTime: nextTime });
       }
     }
 
-    if (segments.length > 0) {
-      segments[segments.length - 1].endTime = totalDuration;
+    if (rawSegments.length > 0) {
+      rawSegments[0].startTime = 0;
+      rawSegments[rawSegments.length - 1].endTime = totalDuration;
     }
 
-    return segments;
+    // 3. Remove tiny micro-blips (< 0.35s) sandwiched between identical chords
+    const cleaned = [];
+    for (let i = 0; i < rawSegments.length; i++) {
+      const seg = rawSegments[i];
+      const dur = seg.endTime - seg.startTime;
+      const prev = cleaned[cleaned.length - 1];
+      const next = rawSegments[i + 1];
+
+      if (dur < 0.35 && prev && next && prev.chord === next.chord) {
+        prev.endTime = seg.endTime;
+      } else if (prev && prev.chord === seg.chord) {
+        prev.endTime = seg.endTime;
+      } else {
+        cleaned.push({ ...seg });
+      }
+    }
+
+    return cleaned;
   }
 
   // --- Essentia.js Analysis Pipeline ---
 
   async function runEssentiaAnalysis(file) {
     isAnalyzing = true;
+    stopSyncLoop();
+    lastActiveIndex = -1;
     hideAnalysisError();
     resultsSection.classList.add('hidden');
     activeChordReadout.classList.add('hidden');
@@ -460,7 +494,7 @@
       await yieldToUi();
       const essentia = await initEssentia();
 
-      setLoadingState(true, 'Decoding audio in browser…', 20);
+      setLoadingState(true, 'Decoding audio in browser…', 18);
       await yieldToUi();
       const { samples, duration, sampleRate } = await decodeAndPrepareMono44100(file);
 
@@ -468,19 +502,34 @@
         throw new Error('The audio file appears to be silent.');
       }
 
-      // 1. BPM & Key on up to a 120-second centered excerpt for fast, accurate estimation
-      setLoadingState(true, 'Estimating BPM and musical key…', 35);
+      // 1. Estimate BPM, Key & Tuning Frequency on a centered excerpt (up to 150s)
+      setLoadingState(true, 'Calibrating tuning, BPM & song key…', 32);
       await yieldToUi();
 
-      const excerptSamples = getCenteredExcerpt(samples, 120, sampleRate);
+      const excerptSamples = getCenteredExcerpt(samples, 150, sampleRate);
       let excerptVec = null;
       let rhythmOut = null;
       let keyOut = null;
+      let tuningOut = null;
       let bpmResult = null;
       let keyResult = null;
+      let detectedTuningHz = 440;
 
       try {
         excerptVec = essentia.arrayToVector(excerptSamples);
+
+        if (typeof essentia.TuningFrequencyExtractor === 'function') {
+          try {
+            tuningOut = essentia.TuningFrequencyExtractor(excerptVec, FRAME_SIZE, HOP_SIZE);
+            const tf = tuningOut?.tuningFrequency;
+            if (Number.isFinite(tf) && tf >= 415 && tf <= 465) {
+              detectedTuningHz = tf;
+            }
+          } catch {
+            detectedTuningHz = 440;
+          }
+        }
+
         rhythmOut = essentia.RhythmExtractor2013(excerptVec);
         const ticks = vectorToJsArray(rhythmOut.ticks);
         bpmResult = {
@@ -497,28 +546,35 @@
         };
       } finally {
         if (excerptVec) excerptVec.delete();
+        deleteEssentiaResult(tuningOut);
         deleteEssentiaResult(rhythmOut);
         deleteEssentiaResult(keyOut);
       }
 
-      // 2. Chunked TonalExtractor across the full track for timestamped chord segments
-      const chunkSamples = CHUNK_SECONDS * sampleRate;
-      const totalChunks = Math.max(1, Math.ceil(samples.length / chunkSamples));
+      // 2. Overlap-context chunked TonalExtractor across the entire track
+      const stepSamples = CHUNK_SECONDS * sampleRate;
+      const padSamples = CHUNK_OVERLAP_SECONDS * sampleRate;
+      const totalChunks = Math.max(1, Math.ceil(samples.length / stepSamples));
       const framePredictions = [];
 
       for (let chunkIdx = 0; chunkIdx < totalChunks; chunkIdx++) {
-        const startSample = chunkIdx * chunkSamples;
-        const endSample = Math.min(samples.length, startSample + chunkSamples);
-        const slice = samples.subarray(startSample, endSample);
+        const coreStart = chunkIdx * stepSamples;
+        const coreEnd = Math.min(samples.length, coreStart + stepSamples);
+        if (coreEnd - coreStart < FRAME_SIZE) break;
 
-        if (slice.length < FRAME_SIZE) break;
+        const readStart = Math.max(0, coreStart - padSamples);
+        const readEnd = Math.min(samples.length, coreEnd + padSamples);
+        const slice = samples.subarray(readStart, readEnd);
 
-        const pct = 45 + Math.round(((chunkIdx + 1) / totalChunks) * 50);
+        const coreStartSec = coreStart / sampleRate;
+        const coreEndSec = coreEnd / sampleRate;
+
+        const pct = 42 + Math.round(((chunkIdx + 1) / totalChunks) * 53);
         setLoadingState(
           true,
           `Detecting chords (${chunkIdx + 1}/${totalChunks})…`,
           pct,
-          `Analyzing ${formatTime(startSample / sampleRate)} – ${formatTime(endSample / sampleRate)}`
+          `Analyzing ${formatTime(coreStartSec)} – ${formatTime(coreEndSec)} • Tuning ${detectedTuningHz.toFixed(1)} Hz`
         );
         await yieldToUi();
 
@@ -526,12 +582,11 @@
         let tonalOut = null;
         try {
           chunkVec = essentia.arrayToVector(slice);
-          tonalOut = essentia.TonalExtractor(chunkVec, FRAME_SIZE, HOP_SIZE, 440);
+          tonalOut = essentia.TonalExtractor(chunkVec, FRAME_SIZE, HOP_SIZE, detectedTuningHz);
 
           const chords = vectorToJsArray(tonalOut.chords_progression);
           const strengths = vectorToJsArray(tonalOut.chords_strength);
 
-          // Fallback to TonalExtractor key if KeyExtractor returned empty
           if (!keyResult?.key && tonalOut.key_key) {
             keyResult = {
               key: tonalOut.key_key,
@@ -541,12 +596,20 @@
           }
 
           for (let i = 0; i < chords.length; i++) {
+            // Center of the analysis frame for accurate time alignment
+            const frameCenterTime = (readStart + i * HOP_SIZE + FRAME_SIZE / 2) / sampleRate;
+            if (frameCenterTime < coreStartSec || frameCenterTime >= coreEndSec) {
+              continue;
+            }
+
             const rawChord = typeof chords[i] === 'string' ? chords[i].trim() : '';
-            const strength = strengths[i] ?? 0;
+            const strength = Number.isFinite(strengths[i]) ? strengths[i] : 0;
             const label = !rawChord || rawChord === 'N' || strength <= 0 ? 'N.C.' : rawChord;
+
             framePredictions.push({
-              time: (startSample + i * HOP_SIZE) / sampleRate,
-              chord: label
+              time: frameCenterTime,
+              chord: label,
+              strength
             });
           }
         } finally {
@@ -555,8 +618,8 @@
         }
       }
 
-      const segments = buildChordSegments(framePredictions, HOP_SIZE, sampleRate, duration);
-      renderAnalysisResults({ duration, bpmResult, keyResult, segments });
+      const segments = buildChordSegments(framePredictions, duration);
+      renderAnalysisResults({ duration, bpmResult, keyResult, detectedTuningHz, segments });
     } catch (err) {
       console.error(err);
       showAnalysisError(err?.message || 'An unexpected error occurred while analyzing the audio.');
@@ -588,7 +651,6 @@
     const stringGap = width / 5;
     const fretGap = height / 4;
 
-    // Top nut or base fret label
     if (voicing.baseFret === 1) {
       const nut = document.createElementNS(svgNS, 'rect');
       nut.setAttribute('x', left);
@@ -609,7 +671,6 @@
       svg.appendChild(fretLabel);
     }
 
-    // Fret lines (5 lines = 4 fret spaces)
     for (let f = 0; f <= 4; f++) {
       const line = document.createElementNS(svgNS, 'line');
       const y = top + f * fretGap;
@@ -622,7 +683,6 @@
       svg.appendChild(line);
     }
 
-    // 6 String lines
     for (let s = 0; s < 6; s++) {
       const line = document.createElementNS(svgNS, 'line');
       const x = left + s * stringGap;
@@ -635,7 +695,6 @@
       svg.appendChild(line);
     }
 
-    // Barre indicator if applicable
     if (voicing.barre) {
       const firstIdx = voicing.frets.findIndex((f) => f >= voicing.barre);
       const lastIdx = voicing.frets.length - 1;
@@ -655,7 +714,6 @@
       }
     }
 
-    // Open/Muted markers & finger dots
     voicing.frets.forEach((fret, idx) => {
       const x = left + idx * stringGap;
       if (fret === -1) {
@@ -695,9 +753,10 @@
 
   // --- Render Analysis Results ---
 
-  function renderAnalysisResults({ duration, bpmResult, keyResult, segments }) {
+  function renderAnalysisResults({ duration, bpmResult, keyResult, detectedTuningHz, segments }) {
     currentSegments = segments;
-    analysisDurationBadge.textContent = `Duration: ${formatTime(duration)}`;
+    lastActiveIndex = -1;
+    analysisDurationBadge.textContent = `Duration: ${formatTime(duration)} • A=${detectedTuningHz.toFixed(1)}Hz`;
 
     if (bpmResult?.bpm) {
       bpmValue.textContent = `${Math.round(bpmResult.bpm)} BPM`;
@@ -783,7 +842,7 @@
         btn.addEventListener('click', () => {
           audioPlayer.currentTime = seg.startTime;
           audioPlayer.play().catch(() => {});
-          highlightActiveChordAtTime(seg.startTime + 0.01);
+          highlightActiveChordAtTime(seg.startTime + 0.01, true);
         });
 
         chordTimeline.appendChild(btn);
@@ -794,22 +853,65 @@
     resultsSection.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   }
 
-  function highlightActiveChordAtTime(currentTime) {
+  // --- 60fps High-Precision Chord Playback Sync ---
+
+  function findSegmentIndexAtTime(currentTime) {
+    let low = 0;
+    let high = currentSegments.length - 1;
+    while (low <= high) {
+      const mid = (low + high) >> 1;
+      const seg = currentSegments[mid];
+      if (currentTime < seg.startTime) {
+        high = mid - 1;
+      } else if (currentTime >= seg.endTime) {
+        low = mid + 1;
+      } else {
+        return mid;
+      }
+    }
+    return -1;
+  }
+
+  function highlightActiveChordAtTime(currentTime, forceScroll = false) {
     if (currentSegments.length === 0) return;
 
-    const activeIdx = currentSegments.findIndex(
-      (seg) => currentTime >= seg.startTime && currentTime < seg.endTime
-    );
+    const activeIdx = findSegmentIndexAtTime(currentTime);
+    if (activeIdx === lastActiveIndex && !forceScroll) return;
+    lastActiveIndex = activeIdx;
 
     const segmentButtons = chordTimeline.querySelectorAll('.chord-segment');
+    let activeButton = null;
+
     segmentButtons.forEach((btn) => {
-      btn.classList.toggle('active', Number(btn.dataset.index) === activeIdx);
+      const isMatch = Number(btn.dataset.index) === activeIdx;
+      btn.classList.toggle('active', isMatch);
+      if (isMatch) activeButton = btn;
     });
 
+    // Smoothly keep the active chord visible inside the timeline scroll container
+    if (activeButton && chordTimeline.scrollHeight > chordTimeline.clientHeight) {
+      const targetTop =
+        activeButton.offsetTop -
+        chordTimeline.offsetTop -
+        chordTimeline.clientHeight / 2 +
+        activeButton.clientHeight / 2;
+      chordTimeline.scrollTo({
+        top: Math.max(0, targetTop),
+        behavior: 'smooth'
+      });
+    }
+
     const activeSeg = activeIdx >= 0 ? currentSegments[activeIdx] : null;
+    const nextSeg =
+      activeIdx >= 0 && activeIdx + 1 < currentSegments.length
+        ? currentSegments[activeIdx + 1]
+        : null;
+
     if (activeSeg) {
       activeChordReadout.classList.remove('hidden');
-      activeChordName.textContent = activeSeg.chord;
+      activeChordName.textContent = nextSeg
+        ? `${activeSeg.chord}  →  Next: ${nextSeg.chord}`
+        : activeSeg.chord;
     }
 
     const diagramCards = chordDiagramsGrid.querySelectorAll('.diagram-card');
@@ -818,8 +920,30 @@
     });
   }
 
+  function startSyncLoop() {
+    stopSyncLoop();
+    const tick = () => {
+      highlightActiveChordAtTime(audioPlayer.currentTime);
+      if (!audioPlayer.paused && !audioPlayer.ended) {
+        syncRafId = requestAnimationFrame(tick);
+      } else {
+        syncRafId = null;
+      }
+    };
+    syncRafId = requestAnimationFrame(tick);
+  }
+
+  audioPlayer.addEventListener('play', startSyncLoop);
+  audioPlayer.addEventListener('playing', startSyncLoop);
+  audioPlayer.addEventListener('pause', stopSyncLoop);
+  audioPlayer.addEventListener('ended', stopSyncLoop);
+  audioPlayer.addEventListener('seeked', () => {
+    highlightActiveChordAtTime(audioPlayer.currentTime, true);
+  });
   audioPlayer.addEventListener('timeupdate', () => {
-    highlightActiveChordAtTime(audioPlayer.currentTime);
+    if (audioPlayer.paused) {
+      highlightActiveChordAtTime(audioPlayer.currentTime);
+    }
   });
 
   // --- YouTube URL Parser & Official Embed Only ---
@@ -894,15 +1018,12 @@
     clearYouTubePlayer();
   });
 
-  // Clean up object URL on page unload
   window.addEventListener('beforeunload', () => {
+    stopSyncLoop();
     if (currentObjectUrl) {
       URL.revokeObjectURL(currentObjectUrl);
     }
   });
 
-  // Preload Essentia WASM engine on page load
-  initEssentia().catch(() => {
-    // Badge already displays retry state; analysis button will also surface the error if clicked
-  });
+  initEssentia().catch(() => {});
 })();
